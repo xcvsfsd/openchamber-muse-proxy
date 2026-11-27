@@ -104,7 +104,7 @@ type ReqActive = {
   sid: string; method: string; path: string; model: string; route: string;
   stage: string; elapsed_s: number; stuck_s: number;
   connect_ms: number | null; up_first_ms: number | null;
-  e2e_first_ms: number | null; sent: number;
+  e2e_first_ms: number | null; sent: number; size?: number;
 };
 type ReqRecent = {
   sid: string; at: string; method: string; path: string; model: string; route: string;
@@ -168,6 +168,29 @@ function isStuck(a: ReqActive): boolean {
   return false;
 }
 
+// deepseek直连卡死：单独爆出，直接提醒压缩会话（只提示一次，避免每秒刷屏）
+function isDeepseekStuck(a: ReqActive): boolean {
+  return isStuck(a) && a.route === 'direct' && (a.model || '').toLowerCase().startsWith('deepseek');
+}
+const deepseekToasted = new Set<string>();
+function notifyDeepseekStuck(list: ReqActive[]) {
+  for (const a of list) {
+    if (deepseekToasted.has(a.sid)) continue;
+    deepseekToasted.add(a.sid);
+    const mb = a.size ? (a.size / 1024 / 1024).toFixed(1) + 'MB' : '';
+    void host.toast({
+      kind: 'error',
+      message: `deepseek直连卡死(sid ${a.sid}，卡${Math.round(a.stuck_s)}s${mb ? `，包${mb}` : ''})，先 /compact 压缩会话或新开会话，别干等`,
+    });
+  }
+  // 防止集合无限涨：只保留最近50个
+  while (deepseekToasted.size > 50) {
+    const first = deepseekToasted.values().next().value;
+    if (first == null) break;
+    deepseekToasted.delete(first);
+  }
+}
+
 // 最新消息：每行拆成单元格，用原生 table 对齐各列（无自定义样式）
 function latestCells(a: ReqActive | ReqRecent): string[] {
   const icon = 'stage' in a
@@ -197,10 +220,12 @@ function draw(full: Full) {
   const actives = h.requests?.active ?? [];
   const recents = h.requests?.recent ?? [];
   const stuckN = actives.filter(isStuck).length;
+  const dsStuck = actives.filter(isDeepseekStuck);
+  if (dsStuck.length > 0) notifyDeepseekStuck(dsStuck);
   const bad = h.autoswitch?.now_blocked || h.preflight?.ok === false;
-  const icon = stuckN > 0 ? '⚠' : bad ? '✗' : '✓';
-  const stateText = stuckN > 0 ? `可能卡住×${stuckN}` : bad ? '异常' : '正常';
-  const tone = stuckN > 0 ? 'warning' : bad ? 'error' : 'success';
+  const icon = dsStuck.length > 0 ? '✗' : stuckN > 0 ? '⚠' : bad ? '✗' : '✓';
+  const stateText = dsStuck.length > 0 ? `deepseek卡死×${dsStuck.length}，压会话` : stuckN > 0 ? `可能卡住×${stuckN}` : bad ? '异常' : '正常';
+  const tone = dsStuck.length > 0 ? 'error' : stuckN > 0 ? 'warning' : bad ? 'error' : 'success';
   statusBadge.update({ label: `${icon} ${stateText}`, tone });
 
   const top0 = full.clash?.top?.[0];
@@ -209,7 +234,8 @@ function draw(full: Full) {
   const showMs = liveMs ?? top0?.delay_ms;
   const clashAt = full.clash?.at ? full.clash.at.slice(11) : '—';
   let netCause = '';
-  if (stuckN > 0) netCause = '在途请求卡住';
+  if (dsStuck.length > 0) netCause = 'deepseek直连卡死，先压缩会话';
+  else if (stuckN > 0) netCause = '在途请求卡住';
   else if (h.autoswitch?.now_blocked) netCause = '当前节点被禁用';
   else if (h.preflight && h.preflight.ok === false) netCause = '探活失败';
   let line2 = clashAt;

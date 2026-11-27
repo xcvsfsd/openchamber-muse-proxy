@@ -157,7 +157,7 @@ def _stamp_full() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def req_begin(method: str, path: str, model: str, route: str) -> str:
+def req_begin(method: str, path: str, model: str, route: str, size: int = 0) -> str:
     """登记一条新请求，返回 sid（#N，面板唯一标识）。"""
     global REQ_SEQ
     now = time.time()
@@ -169,6 +169,7 @@ def req_begin(method: str, path: str, model: str, route: str) -> str:
             "method": method, "path": path[:120], "model": model[:60],
             "route": route, "connect_ms": None,
             "up_first_ms": None, "e2e_first_ms": None, "sent": 0,
+            "size": int(size or 0),
         }
     return sid
 
@@ -226,6 +227,7 @@ def req_finish(sid: str, ok: bool, error: str = "", sent: int = 0,
             "total_s": round(now - e["start"], 2),
             "first_ms": e["e2e_first_ms"], "up_ms": e["up_first_ms"],
             "bytes": sent, "error": (error or "")[:300],
+            "size": int(e.get("size") or 0),
         })
 
 
@@ -256,6 +258,7 @@ def reqs_snapshot():
                 "connect_ms": e["connect_ms"],
                 "up_first_ms": e["up_first_ms"],
                 "e2e_first_ms": e["e2e_first_ms"], "sent": e["sent"],
+                "size": int(e.get("size") or 0),
             }
             for e in sorted(REQS_ACTIVE.values(), key=lambda x: x["start"])
         ]
@@ -995,7 +998,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # 2) 发请求；失败或 403 地区限制则换节点重试一次
         attempts = 0
         switched = ""
-        sid = req_begin(method, self.path, model, "proxy" if via_proxy else "direct")  # 从这里起算一条在用请求；下面所有错误返回前都要先注销
+        sid = req_begin(method, self.path, model, "proxy" if via_proxy else "direct", size=len(body))  # 从这里起算一条在用请求；下面所有错误返回前都要先注销
         while True:
             attempts += 1
             stage = "建连" if via_proxy else "直连建连"
@@ -1003,7 +1006,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             conn = None
             try:
                 conn = self._open(via_proxy, ctx)
-                log(f"[{method} {self.path}] 上游已连接({time.time() - t0:.2f}s) "
+                log(f"[{method} {self.path}] [sid {sid}] 上游已连接({time.time() - t0:.2f}s) "
                     f"{'经' + CFG['proxy'] if via_proxy else '直连'}")
                 req_mark_connect(sid)
                 req_stage(sid, "等上游首字节")
@@ -1013,15 +1016,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 resp = conn.getresponse()
                 req_mark_up(sid)
             except Exception as e:
-                if via_proxy and attempts == 1 and AUTOSWITCH:
-                    node = switch_node(exclude=(switched,) if switched else ())
-                    if node:
-                        switched = node
-                        log(f"[{method} {self.path}] {stage}失败({e})，已换节点 {node} 重试")
+                if attempts == 1:
+                    if via_proxy and AUTOSWITCH:
+                        node = switch_node(exclude=(switched,) if switched else ())
+                        if node:
+                            switched = node
+                            log(f"[{method} {self.path}] [sid {sid}] {stage}失败({e})，已换节点 {node} 重试")
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            continue
+                    elif not via_proxy:
+                        # 直连偶发建连握手超时（opencode.ai 对同IP并发建连限流）：盲重试一次
+                        log(f"[{method} {self.path}] [sid {sid}] {stage}失败({e})，直连重试一次")
                         try:
-                            conn.close()
+                            if conn:
+                                conn.close()
                         except Exception:
                             pass
+                        time.sleep(1)
                         continue
                 if via_proxy:
                     # 兜底：降级直连（TUN 全量时等同没用，仅为不断链）
@@ -1048,9 +1062,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         self.send_proxy_error(502, msg)
                         return
                 else:
+                    timeout_s = FIRST_BYTE_TIMEOUT if stage == "等待上游首字节" else CONNECT_TIMEOUT
+                    hint = ""
+                    if len(body) >= 1024 * 1024:
+                        hint = f"；请求体{len(body) / 1024 / 1024:.1f}MB，会话过长，先 /compact 压缩或新开会话再试"
+                    elif len(body) >= 300 * 1024:
+                        hint = f"；请求体{len(body) // 1024}KB偏大，卡死反复出现就先压缩会话"
                     msg = (f"muse-proxy {stage}失败：{e}"
-                           f"（{FIRST_BYTE_TIMEOUT}s 内上游无数据则为上游/节点卡住）")
-                    log(f"[{method} {self.path}] {msg}")
+                           f"（{timeout_s}s 内上游无数据则为上游/节点卡住，已自动重试1次仍失败{hint}）")
+                    log(f"[{method} {self.path}] [sid {sid}] {msg}")
                     note_error(self.path, "direct", msg)
                     req_finish(sid, False, msg)
                     self.send_proxy_error(504 if stage == "等待上游首字节" else 502, msg)
@@ -1081,7 +1101,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             break
 
-        log(f"[{method} {self.path}] 响应头 {resp.status} ({time.time() - t0:.2f}s) "
+        log(f"[{method} {self.path}] [sid {sid}] 响应头 {resp.status} ({time.time() - t0:.2f}s) "
             f"{'proxy' if via_proxy else 'direct'}")
 
         # 3) 其他上游错误也翻成人话
@@ -1149,10 +1169,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 req_finish(sid, True, err, sent=sent, outcome="warn")
             if err:
                 msg = f"muse-proxy {err}，已发 {sent}B 后断开（本轮回复不完整）"
-                log(f"[{method} {self.path}] {msg} 用时 {dur:.2f}s")
+                log(f"[{method} {self.path}] [sid {sid}] {msg} 用时 {dur:.2f}s")
                 note_error(self.path, "proxy" if via_proxy else "direct", msg)
             else:
-                log(f"[{method} {self.path}] 完成 {sent}B 用时 {dur:.2f}s")
+                log(f"[{method} {self.path}] [sid {sid}] 完成 {sent}B 用时 {dur:.2f}s")
             try:
                 conn.close()
             except Exception:

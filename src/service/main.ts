@@ -30,6 +30,11 @@ type Health = {
   preflight?: { ok: boolean; err: string; runs: number; failures: number; last_run: string };
   autoswitch?: { enabled: boolean; group: string; now: string; now_blocked: boolean };
   last_error?: { time: string; route: string; path: string; error: string };
+  requests?: {
+    active: { sid: string; model: string; route: string; stage: string; elapsed_s: number; stuck_s: number; size?: number }[];
+    recent: { sid: string; model: string; route: string; outcome: string; error: string }[];
+  };
+  traffic?: { up_bytes: number; down_bytes: number };
 };
 
 let health: (Health & { at: string; reachable: boolean }) | null = null;
@@ -140,6 +145,14 @@ async function statusRows() {
     { kind: 'line', id: 'probe', label: '探活', value: probeLabel(), dot: probe?.ok === false ? 'error' : 'success' },
   ];
   const le = health.last_error;
+  const dsStuck = (health.requests?.active ?? []).filter((a) =>
+    a.route === 'direct' && (a.model || '').toLowerCase().startsWith('deepseek') &&
+    ((a.stage === '等上游首字节' && a.stuck_s > 20) || (a.stage === '建连中' && a.stuck_s > 15) || a.stuck_s > 120 || a.elapsed_s > 300));
+  if (dsStuck.length > 0) {
+    const a = dsStuck[0];
+    const mb = a.size ? `，包${(a.size / 1024 / 1024).toFixed(1)}MB` : '';
+    rows.push({ kind: 'note', id: 'ds-stuck', text: `deepseek直连卡死(sid ${a.sid}，卡${Math.round(a.stuck_s)}s${mb})，先 /compact 压缩会话或新开会话`, tone: 'error' });
+  }
   if (le?.time) {
     rows.push({ kind: 'note', id: 'err', text: `${le.time} ${le.error}`.slice(0, 160), tone: 'error' });
   }

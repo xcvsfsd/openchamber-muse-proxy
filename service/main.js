@@ -128,6 +128,12 @@ async function statusRows() {
     { kind: "line", id: "probe", label: "探活", value: probeLabel(), dot: probe?.ok === false ? "error" : "success" }
   ];
   const le = health.last_error;
+  const dsStuck = (health.requests?.active ?? []).filter((a) => a.route === "direct" && (a.model || "").toLowerCase().startsWith("deepseek") && (a.stage === "等上游首字节" && a.stuck_s > 20 || a.stage === "建连中" && a.stuck_s > 15 || a.stuck_s > 120 || a.elapsed_s > 300));
+  if (dsStuck.length > 0) {
+    const a = dsStuck[0];
+    const mb = a.size ? `，包${(a.size / 1024 / 1024).toFixed(1)}MB` : "";
+    rows.push({ kind: "note", id: "ds-stuck", text: `deepseek直连卡死(sid ${a.sid}，卡${Math.round(a.stuck_s)}s${mb})，先 /compact 压缩会话或新开会话`, tone: "error" });
+  }
   if (le?.time) {
     rows.push({ kind: "note", id: "err", text: `${le.time} ${le.error}`.slice(0, 160), tone: "error" });
   }

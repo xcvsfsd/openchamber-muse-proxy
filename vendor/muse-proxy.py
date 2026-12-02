@@ -4,8 +4,10 @@
 部署：scripts/install.sh 拷到 ~/.local/bin/muse-proxy 并注册 systemd user 服务。
 
 按请求体里的 model 字段决定上游链路：
-  * model 以 muse 开头 → 经 HTTP 代理（默认由 MUSE_PROXY_HTTP 提供）访问 opencode.ai
+  * model 以 muse / beam 开头 → 经 HTTP 代理（默认由 MUSE_PROXY_HTTP 提供）访问 opencode.ai
   * 其他模型           → 直连 opencode.ai，完全不受代理节点影响
+
+前缀列表可用环境变量 MUSE_PROXY_MODEL_PREFIXES 覆盖（逗号分隔，默认 muse,beam）。
 
 只监听 127.0.0.1，SSE 流式原样透传。纯标准库，无第三方依赖。
 
@@ -35,7 +37,15 @@ from collections import deque
 DEFAULT_PORT = 8788
 DEFAULT_UPSTREAM = "opencode.ai"
 DEFAULT_PROXY = ""
-MUSE_PREFIX = "muse"
+
+
+def _env_list(name: str, default: str) -> list:
+    return [s.strip().lower() for s in (os.environ.get(name) or default).split(",") if s.strip()]
+
+
+# 走代理的模型前缀：muse* 有地区限制走代理；beam* 也一并走代理
+PROXY_PREFIXES = _env_list("MUSE_PROXY_MODEL_PREFIXES", "muse,beam")
+MUSE_PREFIX = PROXY_PREFIXES[0] if PROXY_PREFIXES else "muse"  # /__health 兼容字段
 
 
 def _env_int(name: str, default: int) -> int:
@@ -589,7 +599,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             return False
         model = str((data or {}).get("model") or "").lower()
-        return model.startswith(MUSE_PREFIX)
+        return any(model.startswith(p) for p in PROXY_PREFIXES)
 
     @staticmethod
     def model_of(body: bytes) -> str:
@@ -608,6 +618,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "upstream": CFG["upstream"],
                 "proxy": CFG["proxy"],
                 "muse_prefix": MUSE_PREFIX,
+                "model_prefixes": PROXY_PREFIXES,
                 "timeouts": {
                     "connect": CONNECT_TIMEOUT,
                     "body": BODY_READ_TIMEOUT,
@@ -1201,7 +1212,7 @@ def main() -> None:
 
     CFG.update(port=args.port, upstream=args.upstream, proxy=args.proxy)
     srv = Server(("127.0.0.1", CFG["port"]), Handler)
-    log(f"muse-proxy 监听 127.0.0.1:{CFG['port']} → {CFG['upstream']}（muse* 经 {CFG['proxy']}，其他直连）")
+    log(f"muse-proxy 监听 127.0.0.1:{CFG['port']} → {CFG['upstream']}（{'/'.join(PROXY_PREFIXES)}* 经 {CFG['proxy']}，其他直连）")
     log(f"超时 建连{CONNECT_TIMEOUT}s 请求体{BODY_READ_TIMEOUT}s 首字节{FIRST_BYTE_TIMEOUT}s 流空闲{STREAM_IDLE_TIMEOUT}s")
     if PREFLIGHT:
         t = threading.Thread(target=prober_loop, name="prober", daemon=True)

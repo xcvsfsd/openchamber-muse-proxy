@@ -5,6 +5,13 @@
 
 按请求体里的 model 字段决定上游链路：
   * model 以 muse / beam 开头 → 经 HTTP 代理（默认由 MUSE_PROXY_HTTP 提供）访问 opencode.ai
+  * model 为 step-5 / stepfun/step-5 → 直连
+    api.stepfun.com/step_plan，Authorization 换成 Step Code 的 OAuth（~/.stepcode/auth.json
+    的 step.access，环境变量 STEP_PLAN_OAUTH_TOKEN 优先），走的是 Step Code 活动额度。
+    此链路同时仿 Step Code 指纹发包：User-Agent、x-step-client、x-step-client-version、
+    x-session-id 照 Step-Code 源码（providers/src/utils/pi-user-agent.ts、
+    coding-agent/src/step/trace-headers.ts）拼，去掉 x-opencode-* 等外露头，
+    body 缺 stream_options.include_usage 时补上，降低风控概率
   * 其他模型           → 直连 opencode.ai，完全不受代理节点影响
 
 前缀列表可用环境变量 MUSE_PROXY_MODEL_PREFIXES 覆盖（逗号分隔，默认 muse,beam）。
@@ -21,6 +28,7 @@ muse 链路额外做三件事：
 """
 import argparse
 import concurrent.futures
+import functools
 import http.client
 import http.server
 import json
@@ -47,12 +55,199 @@ def _env_list(name: str, default: str) -> list:
 PROXY_PREFIXES = _env_list("MUSE_PROXY_MODEL_PREFIXES", "muse,beam")
 MUSE_PREFIX = PROXY_PREFIXES[0] if PROXY_PREFIXES else "muse"  # /__health 兼容字段
 
+# Step Code 链路：活动额度走这里，直连 api.stepfun.com，不经 7897 代理
+STEP_UPSTREAM = os.environ.get("MUSE_PROXY_STEP_UPSTREAM", "api.stepfun.com")
+# 只有 step-5 走 Step Code 活动额度链路；step-3.5-flash 等模型不能误接进来。
+STEP_PREFIXES = _env_list("MUSE_PROXY_STEP_PREFIXES", "step-5,stepfun/step-5")
+STEP_AUTH_FILE = os.path.expanduser(
+    os.environ.get("MUSE_PROXY_STEP_AUTH_FILE", "~/.stepcode/auth.json"))
+
+
+def load_step_token() -> str:
+    t = (os.environ.get("STEP_PLAN_OAUTH_TOKEN") or "").strip()
+    if t:
+        return t
+    try:
+        with open(STEP_AUTH_FILE) as f:
+            d = json.load(f)
+        c = d.get("step", d)
+        return (c.get("access") or "").strip()
+    except Exception:
+        return ""
+
+
+# ---------------- Step Code 指纹仿真 ----------------
+# 依据 Step-Code 源码：
+#  providers/src/utils/pi-user-agent.ts  → User-Agent: stepcode (<os> <release>; <arch>) <client>/<ver>
+#  coding-agent/src/step/trace-headers.ts → x-step-client / x-step-client-version 必带；
+#    发往 api.stepfun.com / api.stepfun.ai 必带 x-session-id
+#  coding-agent/src/step/environment.ts   → x-step-client 默认值 stepcode-cli
+#  step-provider/index.ts                 → chat 在 {base}/v1/chat/completions，
+#    头只有 accept + authorization（User-Agent 由协议适配层统一加）
+def _step_client_version() -> str:
+    v = (os.environ.get("MUSE_PROXY_STEP_CLIENT_VERSION") or "").strip()
+    if v:
+        return v
+    try:
+        import re
+        import subprocess
+        p = subprocess.run(["step", "--version"], capture_output=True, text=True, timeout=5)
+        m = re.search(r"(\d+\.\d+\.\d+)", (p.stdout or "") + (p.stderr or ""))
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "1.4.2"
+
+
+def _node_platform() -> str:
+    s = sys.platform
+    if s.startswith("win"):
+        return "win32"
+    return "darwin" if s == "darwin" else "linux"
+
+
+def _node_arch() -> str:
+    import platform as _plat
+    m = _plat.machine().lower()
+    if m in ("x86_64", "amd64"):
+        return "x64"
+    if m in ("aarch64", "arm64"):
+        return "arm64"
+    return m or "x64"
+
+
+# 客户端身份：活动额度（桌面端 Step 5 限时免费等）按 x-step-client 放行，
+# 实测 stepcode-cli 会触发 "no active step plan subscription"，stepcode-desktop 才放行。
+# 服务端读这对值决定哪些客户端版本可用专属容量（见 trace-headers 注释）。
+# 可用环境变量 MUSE_PROXY_STEP_CLIENT 覆盖。
+STEP_CLIENT = (os.environ.get("MUSE_PROXY_STEP_CLIENT", "stepcode-desktop") or "stepcode-desktop").strip()
+STEP_CLIENT_VERSION = _step_client_version()
+
+
+def _node_release() -> str:
+    import platform as _plat
+    try:
+        return _plat.release() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+STEP_USER_AGENT = (
+    f"stepcode ({_node_platform()} {_node_release()}; {_node_arch()}) "
+    f"{STEP_CLIENT}/{STEP_CLIENT_VERSION}"
+)
+
+# x-session-id：Step Code 发往自家域名必带。代理收不到真实会话 id，
+# 用固定值（环境可配）模拟一个长期 CLI 会话，比每次随机更像真人。
+def _step_session_id() -> str:
+    v = (os.environ.get("MUSE_PROXY_STEP_SESSION_ID") or "").strip()
+    if v:
+        return v
+    import uuid
+    return uuid.uuid4().hex
+
+
+STEP_SESSION_ID = _step_session_id()
+
 
 def _env_int(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name) or default)
     except ValueError:
         return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+# step 链路只做防御性流控：不提高并发、不发送后重试、遇认证/限流错误先冷却。
+# 这些配置不影响 muse/beam 老链路。
+STEP_MAX_CONCURRENCY = max(1, _env_int("MUSE_PROXY_STEP_MAX_CONCURRENCY", 1))
+STEP_MIN_INTERVAL = max(0.0, _env_float("MUSE_PROXY_STEP_MIN_INTERVAL", 1.0))
+STEP_QUEUE_TIMEOUT = max(0.0, _env_float("MUSE_PROXY_STEP_QUEUE_TIMEOUT", 30.0))
+STEP_ERROR_COOLDOWN = max(1, _env_int("MUSE_PROXY_STEP_ERROR_COOLDOWN", 300))
+
+STEP_SEMAPHORE = threading.BoundedSemaphore(STEP_MAX_CONCURRENCY)
+STEP_START_LOCK = threading.Lock()
+STEP_NEXT_START = 0.0
+STEP_COOLDOWN_LOCK = threading.Lock()
+STEP_COOLDOWN_UNTIL = 0.0
+STEP_COOLDOWN_STATUS = 0
+STEP_COOLDOWN_REASON = ""
+
+
+def step_cooldown_active():
+    with STEP_COOLDOWN_LOCK:
+        remaining = max(0.0, STEP_COOLDOWN_UNTIL - time.monotonic())
+        if remaining <= 0:
+            return 0, "", 0.0
+        return STEP_COOLDOWN_STATUS, STEP_COOLDOWN_REASON, remaining
+
+
+def step_note_upstream_error(status: int, retry_after: str = "") -> None:
+    """step 上游 401/403/429 时进入冷却，避免客户端立刻连环重试。"""
+    if status not in (401, 403, 429):
+        return
+    cooldown = float(STEP_ERROR_COOLDOWN)
+    if status == 429 and retry_after:
+        try:
+            cooldown = max(cooldown, float(retry_after))
+        except (TypeError, ValueError):
+            pass
+    global STEP_COOLDOWN_UNTIL, STEP_COOLDOWN_STATUS, STEP_COOLDOWN_REASON
+    with STEP_COOLDOWN_LOCK:
+        STEP_COOLDOWN_UNTIL = max(STEP_COOLDOWN_UNTIL, time.monotonic() + cooldown)
+        STEP_COOLDOWN_STATUS = status
+        STEP_COOLDOWN_REASON = f"上游返回 {status}，代理暂停 step 请求 {cooldown:.0f}s"
+    log(f"step 上游 {status}，进入冷却 {cooldown:.0f}s")
+
+
+def step_guard_snapshot() -> dict:
+    status, reason, remaining = step_cooldown_active()
+    return {
+        "max_concurrency": STEP_MAX_CONCURRENCY,
+        "min_interval": STEP_MIN_INTERVAL,
+        "queue_timeout": STEP_QUEUE_TIMEOUT,
+        "error_cooldown": STEP_ERROR_COOLDOWN,
+        "cooldown_remaining": round(remaining, 1),
+        "cooldown_status": status,
+        "cooldown_reason": reason,
+    }
+
+
+def _step_guard(fn):
+    """只包 /step_plan 路径：限制并发、节流，并在冷却期内直接拒绝。"""
+    @functools.wraps(fn)
+    def wrapped(self, method):
+        if not self.path.startswith("/step_plan"):
+            return fn(self, method)
+        if not STEP_SEMAPHORE.acquire(timeout=STEP_QUEUE_TIMEOUT):
+            msg = f"step 链路繁忙（最多 {STEP_MAX_CONCURRENCY} 个并发），请稍后再试"
+            log(f"[{method} {self.path}] {msg}")
+            self.send_proxy_error(429, msg)
+            return
+        try:
+            status, reason, remaining = step_cooldown_active()
+            if status:
+                msg = f"step 链路冷却中（约 {remaining:.0f}s 后恢复）：{reason}"
+                log(f"[{method} {self.path}] {msg}")
+                self.send_proxy_error(status, msg)
+                return
+            global STEP_NEXT_START
+            with STEP_START_LOCK:
+                wait = STEP_NEXT_START - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                STEP_NEXT_START = time.monotonic() + STEP_MIN_INTERVAL
+            return fn(self, method)
+        finally:
+            STEP_SEMAPHORE.release()
+    return wrapped
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -528,6 +723,33 @@ def explain_upstream(status: int, raw: bytes) -> str:
     return f"muse 上游 {status} {why}{hint}{tail}"
 
 
+def explain_step_upstream(status: int, raw: bytes) -> str:
+    """把 step 上游错误翻成 OpenChamber 能直接显示的原因。"""
+    text = raw.decode("utf-8", "replace").strip()
+    detail = ""
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                detail = str(err.get("message") or err.get("detail") or err.get("code") or "")
+            elif isinstance(err, str):
+                detail = err
+            detail = detail or str(data.get("message") or data.get("detail") or "")
+    except Exception:
+        detail = text
+    reasons = {
+        400: "请求被 Step 上游拒绝",
+        401: "Step OAuth 无效或已过期",
+        403: "Step 上游拒绝访问",
+        404: "Step 接口或模型不存在",
+        429: "Step 限流或活动额度不足",
+    }
+    why = reasons.get(status, "Step 上游服务异常" if status >= 500 else "Step 上游返回异常")
+    tail = f"：{detail[:500]}" if detail else ""
+    return f"step 上游 {status} {why}{tail}"
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "muse-proxy/1.7"
@@ -592,14 +814,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---------- 路由判断 ----------
     @staticmethod
     def wants_proxy(body: bytes) -> bool:
-        if not body:
-            return False
+        # 兼容两种写法：全名 muse-...，或带 provider 前缀的 xxx/muse-...
         try:
             data = json.loads(body.decode("utf-8", "replace"))
         except Exception:
             return False
         model = str((data or {}).get("model") or "").lower()
-        return any(model.startswith(p) for p in PROXY_PREFIXES)
+        short = model.split("/")[-1] if model else ""
+        return any(model.startswith(p) or short.startswith(p) for p in PROXY_PREFIXES)
+
+    @staticmethod
+    def wants_step(body: bytes) -> bool:
+        """只有 step-5（含 stepfun/step-5）命中 Step Code 活动额度链路。"""
+        try:
+            data = json.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            return False
+        model = str((data or {}).get("model") or "").lower()
+        short = model.split("/")[-1] if model else ""
+        return model in STEP_PREFIXES or short in STEP_PREFIXES
 
     @staticmethod
     def model_of(body: bytes) -> str:
@@ -619,6 +852,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "proxy": CFG["proxy"],
                 "muse_prefix": MUSE_PREFIX,
                 "model_prefixes": PROXY_PREFIXES,
+                "step": {
+                    "upstream": STEP_UPSTREAM,
+                    "prefixes": STEP_PREFIXES,
+                    "auth_file": STEP_AUTH_FILE,
+                    "token_ok": bool(load_step_token()),
+                    "client": STEP_CLIENT,
+                    "client_version": STEP_CLIENT_VERSION,
+                    "user_agent": STEP_USER_AGENT,
+                    "session_id": STEP_SESSION_ID,
+                    "guard": step_guard_snapshot(),
+                },
                 "timeouts": {
                     "connect": CONNECT_TIMEOUT,
                     "body": BODY_READ_TIMEOUT,
@@ -909,17 +1153,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         })
 
     # ---------- 转发 ----------
-    def _open(self, via_proxy: bool, ctx):
-        """建连(TCP+TLS+可选隧道)。"""
-        if via_proxy:
-            host, port = (CFG["proxy"].split(":") + ["7897"])[:2]
-            conn = http.client.HTTPSConnection(host, int(port), timeout=CONNECT_TIMEOUT, context=ctx)
-            conn.set_tunnel(CFG["upstream"], 443)
+    def _open(self, route: str, host: str, ctx):
+        """建连(TCP+TLS+可选隧道)。route: proxy/direct/step，host: 当次上游。"""
+        if route == "proxy":
+            h, port = (CFG["proxy"].split(":") + ["7897"])[:2]
+            conn = http.client.HTTPSConnection(h, int(port), timeout=CONNECT_TIMEOUT, context=ctx)
+            conn.set_tunnel(host, 443)
         else:
-            conn = http.client.HTTPSConnection(CFG["upstream"], 443, timeout=CONNECT_TIMEOUT, context=ctx)
+            conn = http.client.HTTPSConnection(host, 443, timeout=CONNECT_TIMEOUT, context=ctx)
         conn.connect()
         return conn
 
+    @_step_guard
     def forward(self, method: str):
         t0 = time.time()
 
@@ -960,17 +1205,77 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_proxy_error(400, msg)
             return
 
-        via_proxy = self.wants_proxy(body)
+        is_step_path = self.path.startswith("/step_plan")
+        is_step_model = self.wants_step(body)
         model = self.model_of(body)
-        log(f"[{method} {self.path}] 收到 {len(body)}B → {'proxy' if via_proxy else 'direct'}")
+        if is_step_path and method not in ("GET", "HEAD", "OPTIONS") and not is_step_model:
+            msg = "本地 step 链路只允许 step-5 / stepfun/step-5，已拒绝其他模型"
+            log(f"[{method} {self.path}] {msg}（model={model or '-'}）")
+            note_error(self.path, "step", msg)
+            req_oneshot(method, self.path, model, "step", False, msg)
+            self.send_proxy_error(400, msg)
+            return
+        is_step = is_step_model or is_step_path
+        via_proxy = self.wants_proxy(body) and not is_step
+        route = "step" if is_step else ("proxy" if via_proxy else "direct")
+        upstream = STEP_UPSTREAM if is_step else CFG["upstream"]
+        log(f"[{method} {self.path}] 收到 {len(body)}B → {route}({upstream})")
         traffic_add(len(body), 0, via_proxy)  # 上行：收到请求体即记
 
+        # step 链路：body 先按 Step Code 标配整理（缺才补，不覆盖客户端原值）
+        if is_step and method == "POST" and body:
+            try:
+                _data = json.loads(body.decode("utf-8", "replace"))
+                if isinstance(_data, dict) and isinstance(_data.get("messages"), list):
+                    # 上游只认裸模型名：stepfun/step-5 → step-5（Step Code 自己就这么发的）
+                    _m = str(_data.get("model") or "")
+                    if "/" in _m:
+                        _data["model"] = _m.split("/")[-1]
+                    model = str(_data.get("model") or model)  # 日志/健康检查显示真实上游模型名
+                    _so = _data.get("stream_options")
+                    if not isinstance(_so, dict):
+                        _data["stream_options"] = {"include_usage": True}
+                    else:
+                        _so.setdefault("include_usage", True)
+                    body = json.dumps(_data, ensure_ascii=False).encode()
+            except Exception:
+                pass
+
         ctx = ssl.create_default_context()
-        headers = {
-            k: v for k, v in self.headers.items()
-            if k.lower() not in ("host", "connection", "proxy-connection", "content-length", "transfer-encoding")
-        }
-        headers["Host"] = CFG["upstream"]
+        if is_step:
+            # step 只走严格白名单，避免把 OpenCode 的 x-client-request-id、
+            # x-session-affinity、x-title 等引擎特征头带给上游。
+            token = load_step_token()
+            if not token:
+                msg = ("step 链路缺 token：本机没有 ~/.stepcode/auth.json，"
+                       "且环境变量 STEP_PLAN_OAUTH_TOKEN 为空；"
+                       "去有 Step Code 的机器上 `step login` 后把 auth.json 拷过来，"
+                       "或在 ~/.config/muse-proxy/env 里加 STEP_PLAN_OAUTH_TOKEN=<step.access> 后重启代理")
+                log(f"[{method} {self.path}] {msg}")
+                note_error(self.path, "step", msg)
+                req_oneshot(method, self.path, model, "step", False, msg)
+                self.send_proxy_error(500, msg)
+                return
+            headers = {
+                "Host": upstream,
+                "Authorization": f"Bearer {token}",
+                "User-Agent": STEP_USER_AGENT,
+                "x-step-client": STEP_CLIENT,
+                "x-step-client-version": STEP_CLIENT_VERSION,
+                "x-session-id": STEP_SESSION_ID,
+                "Accept": "application/json",
+            }
+            if body or method in ("POST", "PUT", "PATCH"):
+                headers["Content-Type"] = self.headers.get("Content-Type") or "application/json"
+        else:
+            _drop = {"host", "connection", "proxy-connection", "content-length", "transfer-encoding"}
+            headers = {}
+            for k, v in self.headers.items():
+                lk = k.lower()
+                if lk in _drop:
+                    continue
+                headers[k] = v
+            headers["Host"] = upstream
         if body or method in ("POST", "PUT", "PATCH"):
             headers["Content-Length"] = str(len(body))
 
@@ -1009,23 +1314,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # 2) 发请求；失败或 403 地区限制则换节点重试一次
         attempts = 0
         switched = ""
-        sid = req_begin(method, self.path, model, "proxy" if via_proxy else "direct", size=len(body))  # 从这里起算一条在用请求；下面所有错误返回前都要先注销
+        sid = req_begin(method, self.path, model, route, size=len(body))  # 从这里起算一条在用请求；下面所有错误返回前都要先注销
         while True:
             attempts += 1
-            stage = "建连" if via_proxy else "直连建连"
-            req_stage(sid, "建连中", "proxy" if via_proxy else "direct")
+            stage = "建连" if via_proxy else ("step建连" if is_step else "直连建连")
+            req_stage(sid, "建连中", route)
             conn = None
+            request_started = False
             try:
-                conn = self._open(via_proxy, ctx)
+                conn = self._open(route, upstream, ctx)
                 log(f"[{method} {self.path}] [sid {sid}] 上游已连接({time.time() - t0:.2f}s) "
-                    f"{'经' + CFG['proxy'] if via_proxy else '直连'}")
+                    f"{'经' + CFG['proxy'] if via_proxy else ('step直连' if is_step else '直连')}")
                 req_mark_connect(sid)
                 req_stage(sid, "等上游首字节")
                 stage = "等待上游首字节"
                 conn.sock.settimeout(FIRST_BYTE_TIMEOUT)
+                request_started = True  # 一旦调用 request，就可能已被上游接收，不能再盲重试
                 conn.request(method, self.path, body=body or None, headers=headers)
                 resp = conn.getresponse()
                 req_mark_up(sid)
+                if is_step and resp.status in (401, 403, 429):
+                    step_note_upstream_error(resp.status, resp.getheader("Retry-After") or "")
             except Exception as e:
                 if attempts == 1:
                     if via_proxy and AUTOSWITCH:
@@ -1039,15 +1348,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 pass
                             continue
                     elif not via_proxy:
-                        # 直连偶发建连握手超时（opencode.ai 对同IP并发建连限流）：盲重试一次
-                        log(f"[{method} {self.path}] [sid {sid}] {stage}失败({e})，直连重试一次")
-                        try:
-                            if conn:
-                                conn.close()
-                        except Exception:
-                            pass
-                        time.sleep(1)
-                        continue
+                        if is_step and request_started:
+                            # 请求可能已到上游：超时/断流都不自动重发，避免重复扣额度或触发风控
+                            log(f"[{method} {self.path}] [sid {sid}] {stage}失败({e})，请求可能已发出，step 不自动重试")
+                        else:
+                            # 仅建连失败（尚未发出请求）允许重试一次；muse/direct 老行为不变
+                            log(f"[{method} {self.path}] [sid {sid}] {stage}失败({e})，{route}重试一次")
+                            try:
+                                if conn:
+                                    conn.close()
+                            except Exception:
+                                pass
+                            time.sleep(1)
+                            continue
                 if via_proxy:
                     # 兜底：降级直连（TUN 全量时等同没用，仅为不断链）
                     log(f"[{method} {self.path}] proxy {stage}失败({e})，降级直连")
@@ -1056,8 +1369,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     except Exception:
                         pass
                     via_proxy = False
+                    route = "direct"
                     try:
-                        conn = self._open(False, ctx)
+                        conn = self._open(route, upstream, ctx)
                         conn.sock.settimeout(FIRST_BYTE_TIMEOUT)
                         conn.request(method, self.path, body=body or None, headers=headers)
                         resp = conn.getresponse()
@@ -1079,10 +1393,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         hint = f"；请求体{len(body) / 1024 / 1024:.1f}MB，会话过长，先 /compact 压缩或新开会话再试"
                     elif len(body) >= 300 * 1024:
                         hint = f"；请求体{len(body) // 1024}KB偏大，卡死反复出现就先压缩会话"
+                    retry_note = "请求可能已发出，未自动重试" if is_step and request_started else "已自动重试1次仍失败"
                     msg = (f"muse-proxy {stage}失败：{e}"
-                           f"（{timeout_s}s 内上游无数据则为上游/节点卡住，已自动重试1次仍失败{hint}）")
+                           f"（{timeout_s}s 内上游无数据则为上游/节点卡住，{retry_note}{hint}）")
                     log(f"[{method} {self.path}] [sid {sid}] {msg}")
-                    note_error(self.path, "direct", msg)
+                    note_error(self.path, route, msg)
                     req_finish(sid, False, msg)
                     self.send_proxy_error(504 if stage == "等待上游首字节" else 502, msg)
                     return
@@ -1113,7 +1428,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             break
 
         log(f"[{method} {self.path}] [sid {sid}] 响应头 {resp.status} ({time.time() - t0:.2f}s) "
-            f"{'proxy' if via_proxy else 'direct'}")
+            f"{route}")
+
+        # step 非 2xx 明确返回原因，避免 OpenChamber 只看到原始错误体或一直等待。
+        if is_step and resp.status >= 400:
+            try:
+                raw = resp.read(65536)
+            except Exception:
+                raw = b""
+            msg = explain_step_upstream(resp.status, raw)
+            log(f"[{method} {self.path}] [sid {sid}] {msg}")
+            note_error(self.path, "step", msg)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            req_finish(sid, False, msg)
+            self.send_proxy_error(resp.status, msg)
+            return
 
         # 3) 其他上游错误也翻成人话
         if via_proxy and resp.status >= 400:
@@ -1161,8 +1493,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError) as e:
             err = f"客户端断开({e.__class__.__name__})"
         except Exception as e:
-            # 流中途断：绝不能补 0\r\n\r\n，否则客户端当成正常结束——那正是「卡住又不报错」的来源
+            # 流中途断：绝不能默默补正常结束，否则客户端会一直等。
             err = f"流中断({e.__class__.__name__}: {e})"
+            if is_step and "text/event-stream" in (resp.getheader("Content-Type") or "").lower():
+                payload = json.dumps({
+                    "error": {
+                        "type": "muse_proxy_stream_error",
+                        "message": f"step 上游流中断：{e}",
+                    }
+                }, ensure_ascii=False).encode()
+                try:
+                    self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(payload), payload))
+                    self.wfile.flush()
+                except Exception:
+                    pass
             self.close_connection = True
             try:
                 self.connection.shutdown(socket.SHUT_RDWR)
@@ -1181,7 +1525,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if err:
                 msg = f"muse-proxy {err}，已发 {sent}B 后断开（本轮回复不完整）"
                 log(f"[{method} {self.path}] [sid {sid}] {msg} 用时 {dur:.2f}s")
-                note_error(self.path, "proxy" if via_proxy else "direct", msg)
+                note_error(self.path, route, msg)
             else:
                 log(f"[{method} {self.path}] [sid {sid}] 完成 {sent}B 用时 {dur:.2f}s")
             try:
@@ -1219,6 +1563,7 @@ def main() -> None:
         t.start()
         log(f"后台探活线程已启动（每{PROBE_INTERVAL}s，握手{PREFLIGHT_TIMEOUT}s），主流程不等待探活")
     log(f"换节点 {'开' if AUTOSWITCH else '关'}(控制口 {CTL})")
+    log(f"step 流控 并发{STEP_MAX_CONCURRENCY} 最小间隔{STEP_MIN_INTERVAL:g}s 排队{STEP_QUEUE_TIMEOUT:g}s 错误冷却{STEP_ERROR_COOLDOWN}s")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

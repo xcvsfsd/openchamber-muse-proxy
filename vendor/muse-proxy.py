@@ -29,6 +29,7 @@ muse 链路额外做三件事：
 健康检查: curl http://127.0.0.1:8788/__health
 """
 import argparse
+import atexit
 import concurrent.futures
 import functools
 import http.client
@@ -422,8 +423,20 @@ PROBER = {"runs": 0, "failures": 0, "last_run": ""}
 
 _STATE_LOCK = threading.Lock()
 
-# 请求序号：#sid 唯一标识来源，只记内存（重启清零）
+# 请求序号：#sid 唯一标识来源。落盘后跨重启继续递增，避免新旧记录 sid 撞车。
 REQ_SEQ = 0
+
+# 落盘位置：面板要跨重启看到历史请求，只放内存每次重启就归零。
+# 默认 ~/.local/state/muse-proxy/，可用 MUSE_PROXY_STATE_DIR 改到别处。
+STATE_DIR = os.path.expanduser(
+    os.environ.get("MUSE_PROXY_STATE_DIR", "~/.local/state/muse-proxy"))
+RECENT_FILE = os.path.join(STATE_DIR, "recent.json")
+USAGE_FILE = os.path.join(STATE_DIR, "usage.json")
+# 最近请求保留条数：面板按会话分组，200 条足够铺开十几个会话；文件也就几十 KB。
+RECENT_MAX = int(os.environ.get("MUSE_PROXY_RECENT_MAX", "200"))
+RECENT_SAVE_MIN_MS = 3000   # 至少隔这么久才写一次盘（高并发时合并写入）
+_recent_dirty = False
+_recent_saved_at = 0.0
 
 
 # 流量统计：实时网速 + 累计流量（只记内存，重启清零）
@@ -435,7 +448,7 @@ TRAFFIC = {
 }
 
 # 进程内累计用量（面板「缓存命中率」用）。只统计带 usage 的请求；
-# 重启清零，按自然日切分（跨天自动归零）。
+# 按自然日切分（跨天自动归零），落盘后跨重启保留当天累计。
 USAGE = {
     "day": "",
     "requests": 0,      # 有 usage 的请求数
@@ -444,6 +457,85 @@ USAGE = {
     "cached": 0,        # 命中总量
     "completion": 0,    # 输出总量
 }
+
+
+def _state_write(path: str, obj) -> None:
+    """原子写 JSON 状态：先写临时文件再 rename，进程被杀也不会留半个文件。"""
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, path)
+    except Exception as e:
+        log(f"[state] 写 {path} 失败：{e}")
+
+
+def _state_read(path: str, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except Exception as e:
+        log(f"[state] 读 {path} 失败（按空处理）：{e}")
+        return default
+
+
+def save_recent(force: bool = False) -> None:
+    """把最近请求落盘。高并发时按 RECENT_SAVE_MIN_MS 合并，避免每条都写盘。"""
+    global _recent_dirty, _recent_saved_at
+    now = time.time()
+    with _STATE_LOCK:
+        if not _recent_dirty:
+            return
+        if not force and (now - _recent_saved_at) * 1000 < RECENT_SAVE_MIN_MS:
+            return
+        snapshot = list(REQS_RECENT)
+        _recent_dirty = False
+        _recent_saved_at = now
+        seq = REQ_SEQ
+    _state_write(RECENT_FILE, {"seq": seq, "recent": snapshot})
+
+
+def save_usage() -> None:
+    with _STATE_LOCK:
+        snapshot = dict(USAGE)
+    _state_write(USAGE_FILE, snapshot)
+
+
+def load_state() -> None:
+    """启动时把上次的最近请求与当日用量读回来。
+
+    - 最近请求整份读回（含 sid 序号），面板重启后仍能看到重启前的会话。
+    - 当日用量只在同一天才恢复；跨天从零开始（统计口径就是「今日」）。
+    """
+    global REQ_SEQ
+    data = _state_read(RECENT_FILE, {}) or {}
+    recent = data.get("recent")
+    if isinstance(recent, list) and recent:
+        # 过滤掉明显坏掉的行，避免一条脏数据让整个面板渲染失败
+        good = [r for r in recent if isinstance(r, dict) and r.get("at") and r.get("sid")]
+        with _STATE_LOCK:
+            REQS_RECENT.clear()
+            REQS_RECENT.extend(good[-RECENT_MAX:])
+            seq = data.get("seq")
+            if isinstance(seq, int) and seq > 0:
+                REQ_SEQ = seq
+            else:
+                try:
+                    REQ_SEQ = max(int(str(r.get("sid") or 0)) for r in good)
+                except ValueError:
+                    REQ_SEQ = 0
+        log(f"[state] 恢复最近请求 {len(good)} 条（序号续到 #{REQ_SEQ}）")
+
+    u = _state_read(USAGE_FILE, {}) or {}
+    if isinstance(u, dict) and u.get("day") == _stamp_full()[:10]:
+        with _STATE_LOCK:
+            for k in ("day", "requests", "cold", "prompt", "cached", "completion"):
+                if isinstance(u.get(k), (int, str)):
+                    USAGE[k] = u[k]
+        log(f"[state] 恢复今日用量：{USAGE['requests']} 条请求，prompt {USAGE['prompt']}")
 
 
 def usage_add(usage) -> None:
@@ -470,6 +562,9 @@ def usage_add(usage) -> None:
             USAGE["completion"] += int(ct)
         if cr <= 0:
             USAGE["cold"] += 1
+    # 每条都落盘：当日汇总就几行字，重写成本可忽略；
+    # 不落盘的话重启后「今日缓存命中」会从半路重新累计，看着像算错。
+    save_usage()
 
 
 def usage_snapshot():
@@ -523,16 +618,26 @@ def traffic_snapshot():
 # stage 流转：收请求 → 建连中 → 等上游首字节 → 流式传输 → 完成/失败
 # 实时流程：每条转发请求的阶段追踪（面板判断卡住/失败用，只记内存，重启清零）
 REQS_ACTIVE = {}           # sid -> entry（在途）
-REQS_RECENT = deque(maxlen=20)  # 已完成（新在前）
+REQS_RECENT = deque(maxlen=RECENT_MAX)  # 已完成（新在前）；面板按会话分组，需要更长的窗口
 
 
 def _usage_of_obj(o):
-    """从一个 JSON 对象里取 usage；兼容 QW 把真值包在 raw_usage.data 里。"""
+    """从一个 JSON 对象里取 usage；兼容 QW 把真值包在 raw_usage.data 里。
+
+    Responses API 的流式事件把用量嵌在 response 里
+    （{"type":"response.completed","response":{...,"usage":{...}}}），
+    muse 这类直通 route 不经过翻译层，只能从这里取，否则面板整列是「—」。
+    """
     if not isinstance(o, dict):
         return None
     u = o.get("usage")
     if isinstance(u, dict) and u:
         return u
+    resp = o.get("response")
+    if isinstance(resp, dict):
+        u = resp.get("usage")
+        if isinstance(u, dict) and u:
+            return u
     ru = o.get("raw_usage")
     if isinstance(ru, dict):
         d = ru.get("data")
@@ -577,7 +682,7 @@ def _stamp_full() -> str:
 
 
 def req_begin(method: str, path: str, model: str, route: str, size: int = 0,
-              client_model: str = "") -> str:
+              client_model: str = "", session: str = "") -> str:
     """登记一条新请求，返回 sid（#N，面板唯一标识）。
 
     model 是实际发给上游的模型名，client_model 是客户端请求里写的（会话）模型名；
@@ -593,6 +698,7 @@ def req_begin(method: str, path: str, model: str, route: str, size: int = 0,
             "sid": sid, "start": now, "stage": "收请求", "stage_ts": now,
             "method": method, "path": path[:120], "model": model[:60],
             "client_model": (client_model or model)[:60], "account": "",
+            "session": (session or "")[:80],
             "prompt_tokens": None, "cached_tokens": None, "completion_tokens": None,
             "route": route, "connect_ms": None,
             "up_first_ms": None, "e2e_first_ms": None, "sent": 0,
@@ -691,15 +797,18 @@ def req_progress(sid: str, n: int) -> None:
 
 def req_finish(sid: str, ok: bool, error: str = "", sent: int = 0,
                outcome: str = "") -> None:
+    global _recent_dirty
     now = time.time()
     with _STATE_LOCK:
         e = REQS_ACTIVE.pop(sid, None)
         if e is None:
             return
         REQS_RECENT.appendleft({
-            "sid": sid, "at": _stamp_full(), "method": e["method"], "path": e["path"],
+            "sid": sid, "at": _stamp_full(), "at_ms": int(now * 1000),
+            "method": e["method"], "path": e["path"],
             "model": e["model"], "client_model": e.get("client_model") or e["model"],
             "account": e.get("account") or "", "route": e["route"],
+            "session": e.get("session") or "",
             "outcome": outcome or ("ok" if ok else "error"),
             "total_s": round(now - e["start"], 2),
             "first_ms": e["e2e_first_ms"], "up_ms": e["up_first_ms"],
@@ -709,22 +818,27 @@ def req_finish(sid: str, ok: bool, error: str = "", sent: int = 0,
             "cached_tokens": e.get("cached_tokens"),
             "completion_tokens": e.get("completion_tokens"),
         })
+        _recent_dirty = True
+    save_recent()
 
 
 def req_oneshot(method: str, path: str, model: str, route: str,
                 ok: bool, error: str) -> None:
     """建 sid 前就失败的请求（请求体坏/禁用节点无候选）：直接记一笔最近记录。"""
-    global REQ_SEQ
+    global REQ_SEQ, _recent_dirty
     with _STATE_LOCK:
         REQ_SEQ += 1
         REQS_RECENT.appendleft({
-            "sid": str(REQ_SEQ), "at": _stamp_full(), "method": method, "path": path[:120],
+            "sid": str(REQ_SEQ), "at": _stamp_full(), "at_ms": int(time.time() * 1000),
+            "method": method, "path": path[:120],
             "model": (model or "")[:60], "client_model": (model or "")[:60], "account": "",
             "route": route,
             "outcome": "ok" if ok else "error",
             "total_s": 0, "first_ms": None, "up_ms": None,
             "bytes": 0, "error": (error or "")[:300],
         })
+        _recent_dirty = True
+    save_recent()
 
 
 def reqs_snapshot():
@@ -2805,7 +2919,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # 2) 发请求；失败或 403 地区限制则换节点重试一次
         attempts = 0
         switched = ""
-        sid = req_begin(method, self.path, model, route, size=len(body), client_model=client_model)  # 从这里起算一条在用请求；下面所有错误返回前都要先注销
+        oc_session = self.headers.get("x-opencode-session-id") or self.headers.get("x-opencode-session") or ""
+        sid = req_begin(method, self.path, model, route, size=len(body), client_model=client_model,
+                        session=oc_session)  # 从这里起算一条在用请求；下面所有错误返回前都要先注销
         while True:
             attempts += 1
             stage = "建连" if via_proxy else ("step建连" if is_step else "直连建连")
@@ -3075,6 +3191,10 @@ def main() -> None:
     args = ap.parse_args()
 
     CFG.update(port=args.port, upstream=args.upstream, proxy=args.proxy)
+    # 先把上次的历史读回来：面板重启后不该从零开始
+    load_state()
+    # SIGTERM（systemctl restart 的常态）不走 finally，得靠 atexit 兜住最后一次落盘
+    atexit.register(lambda: (save_recent(force=True), save_usage()))
     srv = Server(("127.0.0.1", CFG["port"]), Handler)
     _px = f"{'/'.join(PROXY_PREFIXES)}* 经 {CFG['proxy']}" if CFG["proxy"] else f"{'/'.join(PROXY_PREFIXES)}* 直连（未配置 MUSE_PROXY_HTTP）"
     log(f"muse-proxy 监听 127.0.0.1:{CFG['port']} → {CFG['upstream']}（{_px}，其他直连；go-step5 走 {GO_STEP5_ROUTE}，go-qwen38 走 qwenwork/deepseek-flash）")
@@ -3085,11 +3205,30 @@ def main() -> None:
         log(f"后台探活线程已启动（每{PROBE_INTERVAL}s，握手{PREFLIGHT_TIMEOUT}s），主流程不等待探活")
     log(f"换节点 {'开' if AUTOSWITCH else '关'}(控制口 {CTL})")
     log(f"step 流控 并发{STEP_MAX_CONCURRENCY} 最小间隔{STEP_MIN_INTERVAL:g}s 排队{STEP_QUEUE_TIMEOUT:g}s 错误冷却{STEP_ERROR_COOLDOWN}s")
+    log(f"历史落盘 {STATE_DIR}（最近请求 {RECENT_MAX} 条）")
+
+    # 兜底落盘：正常路径每条请求结束都会写（按 3 秒合并），这里防的是
+    # 高并发下最后几条还没到合并窗口就被 SIGKILL 的情况。
+    def _flusher():
+        while True:
+            time.sleep(RECENT_SAVE_MIN_MS / 1000.0)
+            try:
+                save_recent()
+            except Exception:
+                pass
+    threading.Thread(target=_flusher, name="state-flusher", daemon=True).start()
+
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        # 退出前把没落盘的补上（SIGTERM 走 atexit，KeyboardInterrupt 走这里）
+        try:
+            save_recent(force=True)
+            save_usage()
+        except Exception:
+            pass
         srv.server_close()
 
 

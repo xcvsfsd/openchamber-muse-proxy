@@ -34,7 +34,10 @@
   网关有 15s 看门狗，网关停了子进程随 cgroup 一起收
 - 健康检查：`curl http://127.0.0.1:8788/__health`
 - 换节点：`POST /__switch {"node":"..."}`；测速换最快：`POST /__clash-refresh`
-- 流量与最近请求只在内存，重启清零
+- 流量（收发字节）只在内存，重启清零；**最近请求与当日缓存命中落盘**（`~/.local/state/muse-proxy/`，
+  `recent.json` / `usage.json`），重启后继续累计，网关重启面板不会再从零开始。
+  `MUSE_PROXY_STATE_DIR` 换目录，`MUSE_PROXY_RECENT_MAX` 改保留条数（默认 200）。
+  写盘按 3 秒合并；退出时（含 SIGTERM）兜底再写一次。
 - 面板在 `http://127.0.0.1:3001/`（qw-gateway 的反代面板），本扩展 `contributes: {}` 不再注册 UI
 
 ## 安装
@@ -68,6 +71,8 @@
 | `MUSE_PROXY_QW_GATEWAY` | `http://127.0.0.1:8790` | 本地 OpenAI 兼容网关地址 |
 | `MUSE_PROXY_GW_MIN_INTERVAL` | `0.5` | 网关路线出发错峰（秒），0 关闭；不限制并发 |
 | `MUSE_PROXY_PREFLIGHT` | 开 | 后台节点探活，主流程不等待 |
+| `MUSE_PROXY_STATE_DIR` | `~/.local/state/muse-proxy` | 最近请求与当日用量落盘目录 |
+| `MUSE_PROXY_RECENT_MAX` | `200` | 最近请求保留条数 |
 
 ## License
 

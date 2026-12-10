@@ -1,7 +1,7 @@
 {
   "name": "openchamber-muse-proxy",
-  "version": "0.58.0",
-  "description": "muse 分流代理状态：节点、探活、异常 + 一键换节点",
+  "version": "0.59.0",
+  "description": "本地分流反代：按模型前缀决定走代理还是直连，并把 OpenAI 协议翻译给只懂 chat 的上游",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -13,28 +13,6 @@
     "id": "muse-proxy",
     "name": "网络代理",
     "icon": "assets/icon.svg",
-    "contributes": {
-      "service": {
-        "entry": "service/main.js",
-        "runtime": "host",
-        "permissions": { "exec": ["systemctl", "python3"] }
-      },
-      "statusSection": {
-        "entry": "status/index.html",
-        "title": "网络代理",
-        "height": 340
-      }
-    }
-  },
-  "scripts": {
-    "build": "bunx openchamber-guest-bundle src/status/main.ts status/main.js && bunx openchamber-guest-bundle --node src/service/main.ts service/main.js",
-    "typecheck": "tsc --noEmit"
-  },
-  "dependencies": {
-    "@openchamber/sdk": "2.7.2"
-  },
-  "devDependencies": {
-    "@types/bun": "latest",
-    "typescript": "^5.9.2"
+    "contributes": {}
   }
 }

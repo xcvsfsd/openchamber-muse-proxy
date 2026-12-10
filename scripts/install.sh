@@ -11,8 +11,9 @@ ENV_FILE="$ENV_DIR/env"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT="$UNIT_DIR/muse-proxy.service"
 
-PROXY=""
-CTL=""
+# 本机代理/控制口地址由参数或环境变量给，脚本里不放具体主机
+PROXY="${MUSE_PROXY_HTTP:-}"
+CTL="${MUSE_PROXY_CTL:-}"
 PATCH_OPENCODE=0
 FORCE=0
 while [ $# -gt 0 ]; do

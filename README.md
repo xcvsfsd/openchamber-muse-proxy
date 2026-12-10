@@ -1,44 +1,74 @@
 # openchamber-muse-proxy
 
-muse 分流代理（`~/.local/bin/muse-proxy`）的 OpenChamber 扩展：状态栏小面板 + 后台 service。
-按请求体 `model` 以 muse 开头走代理，其余直连，只监听 127.0.0.1。
+本地分流反向代理。按请求体里的 `model` 决定上游，把 OpenAI Chat 协议翻译给只懂 chat 的上游，
+其余原样透传。纯标准库 Python，只监听 `127.0.0.1:8788`。
 
-![网络代理](screenshot.png)
+## 分流规则
 
-## 状态栏小面板（五固定行，1s 自动刷）
+| 命中 | 去哪 |
+|---|---|
+| `muse*` / `beam*` | 经 `MUSE_PROXY_HTTP` 指定的 HTTP 代理访问 `opencode.ai` |
+| `qwen3.8-flash`（含 `opencode-go/` 前缀） | 转本地网关的 `deepseek-flash` |
+| `step-5`（go 线） | 按 `MUSE_PROXY_GO_STEP5_ROUTE`：`qwenwork` / `workbuddy` / `stepcode` / `direct` |
+| `/stepfun/v1` 前门 | 按 `MUSE_PROXY_STEP5_ROUTE`，`stepcode` 路线会仿 Step Code 指纹发包 |
+| 其他 | 直连 `opencode.ai` |
 
-- `网络代理：` + 状态徽标 + `[刷新]`（测速+换最快，约 10-20s）
-- 更新时间 + Top 延迟，如 `16:33:09 延迟:194ms`；延迟每 60 秒自动重测当前节点
-- `代理服务：` + 状态徽标 + `[重启]`
-- 更新时间 + 累计流量，如 `13:47:06 累计:277.46MB`
-- 最新 5 条请求，原生表格对齐：`✓ ｜ 🤖muse ｜ 📦99.8KB ｜ ⏱9.63s ｜ 🥇2826ms`（失败行末尾带 `⚠️原因`）
+前缀可用 `MUSE_PROXY_MODEL_PREFIXES` 覆盖（逗号分隔）。
 
-异常时在对应更新时间行追加原因（如 `· 原因：在途请求卡住`）；除两个按钮外其余只做展示，不可点击。
+## 协议翻译
 
-## 说明
+客户端按模型能力选协议，而上游多数只懂 OpenAI `/chat/completions`：
 
-- 切节点只影响新建连接，在途流不受影响；香港/台湾节点对 muse 不可用，测速自动排除
-- 流量/日志记录只记内存，重启清零
+- `/messages`（Anthropic）→ chat，回包再译回 Anthropic SSE
+- `/responses`（OpenAI Responses）→ chat，回包译回 Responses SSE
+- `previous_response_id` 靠进程内存里的 transcript 续接（只存消息，不存密钥）
 
-## 迁移到新机器
+译不动就返回 400 并说明原因，绝不悄悄走原生扣费。
 
-脚本唯一真相在 `vendor/muse-proxy.py`，一键安装：
+**已知边界**：`max_tokens` 小于思考所需时，正文可能是空的（预算被 reasoning 吃光），
+此时思考内容仍会通过 thinking 块返回，不是卡死。
+
+## 运维
+
+- 本机由 qw-gateway 托管为子进程（`muse-proxy.service` 已 disable，单元留着回退）；
+  网关有 15s 看门狗，网关停了子进程随 cgroup 一起收
+- 健康检查：`curl http://127.0.0.1:8788/__health`
+- 换节点：`POST /__switch {"node":"..."}`；测速换最快：`POST /__clash-refresh`
+- 流量与最近请求只在内存，重启清零
+- 面板在 `http://127.0.0.1:3001/`（qw-gateway 的反代面板），本扩展 `contributes: {}` 不再注册 UI
+
+## 安装
 
 ```bash
-./scripts/install.sh [--proxy 宿主机:7897] [--ctl 宿主机:9097]
+./scripts/install.sh --proxy <代理主机>:7897 [--ctl <控制口主机>:9097]
 ```
 
 做四件事：拷脚本到 `~/.local/bin`（自动备份旧的）、写 `~/.config/muse-proxy/env`、
-注册 systemd user 服务并启动、健康检查。有 systemd 才注册服务，
-无 systemd 的机器装完扩展后在面板点「重启/拉起」即可。
+注册 systemd user 服务、健康检查。没有 systemd 的机器只拷脚本。
 
-`opencode.json` 默认不碰，装完按脚本最后打印的片段手动合
-`provider.opencode-go.options.baseURL = http://127.0.0.1:8788/zen/go/v1`。
+源码唯一真相是 `vendor/muse-proxy.py`。代理地址与控制口地址都不写进源码，
+只能由参数或环境变量（`MUSE_PROXY_HTTP` / `MUSE_PROXY_CTL`）提供；
+留空表示不启用（`muse*` 会退回直连，换节点接口返回未配置）。
 
-## 构建
+`opencode.json` 默认不碰，装完手工合：
 
-```bash
-bun run build
+```json
+{ "provider": { "opencode-go": { "options": { "baseURL": "http://127.0.0.1:8788/zen/go/v1" } } } }
 ```
 
-输出 `status/main.js`、`service/main.js` 必须提交（安装时不构建）。
+## 主要环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MUSE_PROXY_PORT` | `8788` | 监听端口（仅 127.0.0.1） |
+| `MUSE_PROXY_HTTP` | 空 | 走代理的出口，`host:port` |
+| `MUSE_PROXY_CTL` | 空 | mihomo/Clash 控制口，换节点与测速用 |
+| `MUSE_PROXY_MODEL_PREFIXES` | `muse,beam` | 走代理的模型前缀 |
+| `MUSE_PROXY_GO_STEP5_ROUTE` | `qwenwork` | go 线 `step-5` 的四档路线 |
+| `MUSE_PROXY_QW_GATEWAY` | `http://127.0.0.1:8790` | 本地 OpenAI 兼容网关地址 |
+| `MUSE_PROXY_GW_MIN_INTERVAL` | `0.5` | 网关路线出发错峰（秒），0 关闭；不限制并发 |
+| `MUSE_PROXY_PREFLIGHT` | 开 | 后台节点探活，主流程不等待 |
+
+## License
+
+MIT

@@ -432,6 +432,58 @@ TRAFFIC = {
     "up_muse": 0, "down_muse": 0,
     "events": deque(maxlen=1200),  # (ts, up_n, down_n)，算窗口速率用
 }
+
+# 进程内累计用量（面板「缓存命中率」用）。只统计带 usage 的请求；
+# 重启清零，按自然日切分（跨天自动归零）。
+USAGE = {
+    "day": "",
+    "requests": 0,      # 有 usage 的请求数
+    "cold": 0,          # 命中 0 的请求数（每条都要付全价）
+    "prompt": 0,        # prompt token 总量（含命中）
+    "cached": 0,        # 命中总量
+    "completion": 0,    # 输出总量
+}
+
+
+def usage_add(usage) -> None:
+    """把一条请求的 usage 累加进当日统计。"""
+    if not isinstance(usage, dict) or not usage:
+        return
+    pt = usage.get("prompt_tokens")
+    if pt is None:
+        pt = usage.get("input_tokens")
+    ct = usage.get("completion_tokens")
+    if ct is None:
+        ct = usage.get("output_tokens")
+    if not isinstance(pt, (int, float)):
+        return
+    cr = _cached_of(usage)
+    day = _stamp_full()[:10]
+    with _STATE_LOCK:
+        if USAGE["day"] != day:
+            USAGE.update(day=day, requests=0, cold=0, prompt=0, cached=0, completion=0)
+        USAGE["requests"] += 1
+        USAGE["prompt"] += int(pt)
+        USAGE["cached"] += int(cr)
+        if isinstance(ct, (int, float)):
+            USAGE["completion"] += int(ct)
+        if cr <= 0:
+            USAGE["cold"] += 1
+
+
+def usage_snapshot():
+    with _STATE_LOCK:
+        u = dict(USAGE)
+    p = u.get("prompt") or 0
+    c = u.get("cached") or 0
+    return {
+        "day": u.get("day") or "",
+        "requests": u.get("requests") or 0,
+        "cold": u.get("cold") or 0,
+        "prompt": p, "cached": c, "completion": u.get("completion") or 0,
+        "hit_rate": round(c / p * 100, 1) if p else 0.0,
+        "note": "进程内累计，重启清零；冷=该前缀在此账号上首次出现，按全价计费",
+    }
 TRAFFIC_WINDOW = 5.0  # 速率窗口秒（滑动窗口内累计字节，用于 5s 内网速）
 
 
@@ -577,10 +629,18 @@ def req_set_usage(sid: str, usage) -> None:
             cr = int(v) if isinstance(v, (int, float)) else None
     with _STATE_LOCK:
         e = REQS_ACTIVE.get(sid)
+        # 只累加一次（同一条请求的 usage 帧可能被重复扫到）
+        if e is not None and not e.get("_usage_added"):
+            e["_usage_added"] = True
+            _add = True
+        else:
+            _add = False
         if e is not None:
             if pt is not None: e["prompt_tokens"] = pt
             if ct is not None: e["completion_tokens"] = ct
             if cr is not None: e["cached_tokens"] = cr
+    if _add:
+        usage_add(usage)
 
 
 def req_stage(sid: str, stage: str, route=None) -> None:
@@ -2080,6 +2140,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 },
                 "last_error": LAST,
                 "requests": reqs_snapshot(),
+                "usage": usage_snapshot(),
                 "traffic": traffic_snapshot(),
             }, ensure_ascii=False).encode()
             self.send_response(200)

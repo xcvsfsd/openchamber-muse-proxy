@@ -1495,6 +1495,8 @@ def _translate_eof(trans, req_model, ctx):
         evs.append(("message_stop", {"type": "message_stop"}))
         ctx["done"] = True
         return evs
+    if ctx.get("stop"):
+        return _responses_finish(ctx, {}, req_model)
     rid = ctx.get("rid") or ("resp_" + uuid.uuid4().hex[:24])
     out = {"type": "response.completed", "response": {
         "id": rid, "object": "response", "created": int(time.time()),
@@ -1563,6 +1565,9 @@ def _oai_frame_to_responses(obj, req_model, ctx):
                         "item_id": ent["tid"], "output_index": ctx["tool_order"].index(idx) + 1, "delta": arg}))
     fr = ch.get("finish_reason")
     if fr:
+        ctx["stop"] = fr
+        # 内容块先收尾；response.completed 要等 usage 帧（finish 之后的空 choices 帧）才发，
+        # 否则 usage 恒为 0，客户端拿不到 input/cache 统计。
         if ctx.get("item_open"):
             evs.append(("response.output_text.done", {"type": "response.output_text.done",
                         "item_id": ctx["mid"], "output_index": 0, "content_index": 0,
@@ -1574,6 +1579,7 @@ def _oai_frame_to_responses(obj, req_model, ctx):
                         "output_index": 0, "item": {"type": "message", "id": ctx["mid"],
                                                    "status": "completed", "role": "assistant",
                                                    "content": [{"type": "output_text", "text": ctx.get("text", ""), "annotations": []}]}}))
+            ctx["item_open"] = False
         for idx in ctx.get("tool_order", []):
             ent = ctx["tools"][idx]
             oi = ctx["tool_order"].index(idx) + 1
@@ -1581,37 +1587,42 @@ def _oai_frame_to_responses(obj, req_model, ctx):
                         "output_index": oi, "item": {"type": "function_call", "id": ent["tid"],
                                                     "call_id": ent["tid"], "name": ent["name"],
                                                     "arguments": ent["args"], "status": "completed"}}))
-        u = obj.get("usage") or {}
-        tools_out = []
-        for idx in ctx.get("tool_order", []):
-            ent = ctx["tools"][idx]
-            tools_out.append({"type": "function_call", "id": ent["tid"], "call_id": ent["tid"],
-                              "name": ent["name"], "arguments": ent["args"], "status": "completed"})
-        msg_item = {"type": "message", "id": ctx["mid"], "status": "completed", "role": "assistant",
-                    "content": [{"type": "output_text", "text": ctx.get("text", ""), "annotations": []}]}
-        items = [msg_item] + tools_out
-        _pw = u.get("prompt_tokens_details") or {}
-        _cr = (_pw.get("cached_tokens") or 0) if isinstance(_pw, dict) else 0
-        _ru = {"input_tokens": u.get("prompt_tokens", 0) or 0,
-               "output_tokens": u.get("completion_tokens", 0) or 0,
-               "total_tokens": u.get("total_tokens", 0) or 0}
-        if _cr:
-            _ru["input_tokens_details"] = {"cached_tokens": _cr}
-        comp = {"type": "response.completed", "response": {
-            "id": ctx["rid"], "object": "response",
-            "created": obj.get("created") if isinstance(obj.get("created"), int) else int(time.time()),
-            "status": "completed", "model": req_model, "output": items,
-            "usage": _ru}}
-        evs.append(("response.completed", comp))
-        if ctx.get("rid"):
-            _store_transcript(ctx["rid"],
-                              ctx.get("req_messages") if isinstance(ctx.get("req_messages"), list) else [],
-                              {"role": "assistant", "content": ctx.get("text", ""),
-                               "tool_calls": [{"id": t["tid"], "type": "function",
-                                              "function": {"name": t["name"], "arguments": t["args"]}}
-                                             for t in (ctx["tools"][i] for i in ctx.get("tool_order", []))]})
-        ctx["done"] = True
+    if ctx.get("stop") and not ctx.get("done") and (obj.get("usage") or not fr):
+        evs.extend(_responses_finish(ctx, obj, req_model))
     return evs
+
+
+def _responses_finish(ctx, obj, req_model):
+    """发 response.completed（带 usage）并落 transcript。"""
+    u = obj.get("usage") or {}
+    tools_out = []
+    for idx in ctx.get("tool_order", []):
+        ent = ctx["tools"][idx]
+        tools_out.append({"type": "function_call", "id": ent["tid"], "call_id": ent["tid"],
+                          "name": ent["name"], "arguments": ent["args"], "status": "completed"})
+    msg_item = {"type": "message", "id": ctx["mid"], "status": "completed", "role": "assistant",
+                "content": [{"type": "output_text", "text": ctx.get("text", ""), "annotations": []}]}
+    items = [msg_item] + tools_out
+    _pw = u.get("prompt_tokens_details") or {}
+    _cr = (_pw.get("cached_tokens") or 0) if isinstance(_pw, dict) else 0
+    _ru = {"input_tokens": u.get("prompt_tokens", 0) or 0,
+           "output_tokens": u.get("completion_tokens", 0) or 0,
+           "total_tokens": u.get("total_tokens", 0) or 0}
+    if _cr:
+        _ru["input_tokens_details"] = {"cached_tokens": _cr}
+    comp = {"type": "response.completed", "response": {
+        "id": ctx["rid"], "object": "response",
+        "created": obj.get("created") if isinstance(obj.get("created"), int) else int(time.time()),
+        "status": "completed", "model": req_model, "output": items, "usage": _ru}}
+    if ctx.get("rid"):
+        _store_transcript(ctx["rid"],
+                          ctx.get("req_messages") if isinstance(ctx.get("req_messages"), list) else [],
+                          {"role": "assistant", "content": ctx.get("text", ""),
+                           "tool_calls": [{"id": t["tid"], "type": "function",
+                                          "function": {"name": t["name"], "arguments": t["args"]}}
+                                         for t in (ctx["tools"][i] for i in ctx.get("tool_order", []))]})
+    ctx["done"] = True
+    return [("response.completed", comp)]
 
 
 def forward_translated(handler, conn, resp, trans, req_model, want_stream, sid, t0, req_messages):

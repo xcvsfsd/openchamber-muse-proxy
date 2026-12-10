@@ -467,6 +467,51 @@ REQS_ACTIVE = {}           # sid -> entry（在途）
 REQS_RECENT = deque(maxlen=20)  # 已完成（新在前）
 
 
+def _usage_of_obj(o):
+    """从一个 JSON 对象里取 usage；兼容 QW 把真值包在 raw_usage.data 里。"""
+    if not isinstance(o, dict):
+        return None
+    u = o.get("usage")
+    if isinstance(u, dict) and u:
+        return u
+    ru = o.get("raw_usage")
+    if isinstance(ru, dict):
+        d = ru.get("data")
+        if isinstance(d, dict) and d:
+            return d
+    return None
+
+
+def _frame_usage(frame):
+    """SSE data 段（可能是多行 data 拼接）里的 usage。"""
+    try:
+        text = frame.decode("utf-8", "replace").strip()
+        if not text or text == "[DONE]":
+            return None
+        return _usage_of_obj(json.loads(text))
+    except Exception:
+        return None
+
+
+def _chunk_usage(chunk: bytes):
+    """直通流：一坨字节里可能含多帧，扫到最后一份 usage 为止。"""
+    found = None
+    try:
+        for line in chunk.split(b"\n"):
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            body = line[5:].strip()
+            if not body or body == b"[DONE]":
+                continue
+            u = _usage_of_obj(json.loads(body.decode("utf-8", "replace")))
+            if u:
+                found = u
+    except Exception:
+        return found
+    return found
+
+
 def _stamp_full() -> str:
     import datetime
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -489,6 +534,7 @@ def req_begin(method: str, path: str, model: str, route: str, size: int = 0,
             "sid": sid, "start": now, "stage": "收请求", "stage_ts": now,
             "method": method, "path": path[:120], "model": model[:60],
             "client_model": (client_model or model)[:60], "account": "",
+            "prompt_tokens": None, "cached_tokens": None, "completion_tokens": None,
             "route": route, "connect_ms": None,
             "up_first_ms": None, "e2e_first_ms": None, "sent": 0,
             "size": int(size or 0),
@@ -504,6 +550,37 @@ def req_set_account(sid: str, account: str) -> None:
         e = REQS_ACTIVE.get(sid)
         if e is not None:
             e["account"] = str(account)[:40]
+
+
+def req_set_usage(sid: str, usage) -> None:
+    """记录这一条请求的 token 与缓存命中（面板用来判断「到底有没有吃上缓存」）。
+
+    上游 usage 形状两种都见过：
+      · OpenAI chat 直通：prompt_tokens / prompt_tokens_details.cached_tokens
+      · 翻译层回给客户端的：input_tokens / cache_read_input_tokens
+    """
+    if not isinstance(usage, dict) or not usage:
+        return
+    def pick(*names):
+        for n in names:
+            v = usage.get(n)
+            if isinstance(v, (int, float)):
+                return int(v)
+        return None
+    pt = pick("prompt_tokens", "input_tokens")
+    ct = pick("completion_tokens", "output_tokens")
+    cr = pick("cache_read_input_tokens", "cached_tokens")
+    if cr is None:
+        det = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+        if isinstance(det, dict):
+            v = det.get("cached_tokens")
+            cr = int(v) if isinstance(v, (int, float)) else None
+    with _STATE_LOCK:
+        e = REQS_ACTIVE.get(sid)
+        if e is not None:
+            if pt is not None: e["prompt_tokens"] = pt
+            if ct is not None: e["completion_tokens"] = ct
+            if cr is not None: e["cached_tokens"] = cr
 
 
 def req_stage(sid: str, stage: str, route=None) -> None:
@@ -561,6 +638,9 @@ def req_finish(sid: str, ok: bool, error: str = "", sent: int = 0,
             "first_ms": e["e2e_first_ms"], "up_ms": e["up_first_ms"],
             "bytes": sent, "error": (error or "")[:300],
             "size": int(e.get("size") or 0),
+            "prompt_tokens": e.get("prompt_tokens"),
+            "cached_tokens": e.get("cached_tokens"),
+            "completion_tokens": e.get("completion_tokens"),
         })
 
 
@@ -1114,6 +1194,48 @@ def anthropic_to_chat(body):
     return out
 
 
+def _cached_of(u):
+    """从 chat usage 里取缓存命中 token 数（两种形状都兼容）。"""
+    if not isinstance(u, dict):
+        return 0
+    for k in ("cache_read_input_tokens", "cached_tokens"):
+        v = u.get(k)
+        if isinstance(v, (int, float)) and v:
+            return int(v)
+    for key in ("prompt_tokens_details", "input_tokens_details"):
+        det = u.get(key)
+        if isinstance(det, dict):
+            v = det.get("cached_tokens")
+            if isinstance(v, (int, float)) and v:
+                return int(v)
+    return 0
+
+
+def _anthropic_usage(u):
+    """Anthropic 口径：input_tokens 只算未命中的新增，命中单列，总量为两者之和。"""
+    u = u if isinstance(u, dict) else {}
+    total = u.get("prompt_tokens") or u.get("input_tokens") or 0
+    cr = _cached_of(u)
+    out = {"input_tokens": max(0, int(total) - cr),
+           "output_tokens": int(u.get("completion_tokens") or u.get("output_tokens") or 0)}
+    if cr:
+        out["cache_read_input_tokens"] = cr
+    return out
+
+
+def _responses_usage(u):
+    """Responses 口径：input_tokens 含全部 prompt，命中放 input_tokens_details。"""
+    u = u if isinstance(u, dict) else {}
+    total = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+    out = {"input_tokens": total,
+           "output_tokens": int(u.get("completion_tokens") or u.get("output_tokens") or 0),
+           "total_tokens": int(u.get("total_tokens") or (total + int(u.get("completion_tokens") or 0)))}
+    cr = _cached_of(u)
+    if cr:
+        out["input_tokens_details"] = {"cached_tokens": cr}
+    return out
+
+
 def chat_to_anthropic(resp, req_model):
     """OpenAI Chat Completions（非流式）→ Anthropic Messages。"""
     if not isinstance(resp, dict):
@@ -1146,8 +1268,7 @@ def chat_to_anthropic(resp, req_model):
         "id": resp.get("id") if isinstance(resp.get("id"), str) else "",
         "type": "message", "role": "assistant", "model": req_model,
         "content": content, "stop_reason": stop, "stop_sequence": None,
-        "usage": {"input_tokens": u.get("prompt_tokens", 0) or 0,
-                  "output_tokens": u.get("completion_tokens", 0) or 0},
+        "usage": _anthropic_usage(u),
     }
 
 
@@ -1284,9 +1405,7 @@ def chat_to_responses(resp, req_model):
     return {
         "id": rid, "object": "response", "created": created,
         "model": req_model, "status": "completed", "output": items,
-        "usage": {"input_tokens": u.get("prompt_tokens", 0) or 0,
-                  "output_tokens": u.get("completion_tokens", 0) or 0,
-                  "total_tokens": u.get("total_tokens", 0) or 0},
+        "usage": _responses_usage(u),
     }
 
 
@@ -1451,13 +1570,11 @@ def _oai_frame_to_anthropic(obj, req_model, ctx):
 
 def _anthropic_finish(ctx):
     """发 message_delta（带 usage）+ message_stop，并把 ctx 标记完成。"""
-    u = ctx.get("usage") or {}
-    usage = {"output_tokens": u.get("completion_tokens", 0) or 0}
-    if u.get("prompt_tokens") is not None:
-        usage["input_tokens"] = u.get("prompt_tokens") or 0
-    cr = ctx.get("cache_read") or 0
-    if cr:
-        usage["cache_read_input_tokens"] = cr
+    u = dict(ctx.get("usage") or {})
+    # 用 ctx 里记到的缓存命中覆盖（上游 usage 帧本身也可能带）
+    if ctx.get("cache_read") and not _cached_of(u):
+        u["cache_read_input_tokens"] = ctx["cache_read"]
+    usage = _anthropic_usage(u)
     ctx["done"] = True
     return [
         ("message_delta", {"type": "message_delta",
@@ -1483,12 +1600,10 @@ def _translate_eof(trans, req_model, ctx):
             ctx["think_open"] = False
         for bi, _b in enumerate(ctx.get("blocks", [])):
             evs.append(("content_block_stop", {"type": "content_block_stop", "index": bi}))
-        u = ctx.get("usage") or {}
-        usage = {"output_tokens": u.get("completion_tokens", 0) or 0}
-        if u.get("prompt_tokens") is not None:
-            usage["input_tokens"] = u.get("prompt_tokens") or 0
-        if ctx.get("cache_read"):
-            usage["cache_read_input_tokens"] = ctx["cache_read"]
+        u = dict(ctx.get("usage") or {})
+        if ctx.get("cache_read") and not _cached_of(u):
+            u["cache_read_input_tokens"] = ctx["cache_read"]
+        usage = _anthropic_usage(u)
         evs.append(("message_delta", {"type": "message_delta",
                     "delta": {"stop_reason": "end_turn", "stop_sequence": None},
                     "usage": usage}))
@@ -1603,13 +1718,7 @@ def _responses_finish(ctx, obj, req_model):
     msg_item = {"type": "message", "id": ctx["mid"], "status": "completed", "role": "assistant",
                 "content": [{"type": "output_text", "text": ctx.get("text", ""), "annotations": []}]}
     items = [msg_item] + tools_out
-    _pw = u.get("prompt_tokens_details") or {}
-    _cr = (_pw.get("cached_tokens") or 0) if isinstance(_pw, dict) else 0
-    _ru = {"input_tokens": u.get("prompt_tokens", 0) or 0,
-           "output_tokens": u.get("completion_tokens", 0) or 0,
-           "total_tokens": u.get("total_tokens", 0) or 0}
-    if _cr:
-        _ru["input_tokens_details"] = {"cached_tokens": _cr}
+    _ru = _responses_usage(u)
     comp = {"type": "response.completed", "response": {
         "id": ctx["rid"], "object": "response",
         "created": obj.get("created") if isinstance(obj.get("created"), int) else int(time.time()),
@@ -1724,6 +1833,9 @@ def forward_translated(handler, conn, resp, trans, req_model, want_stream, sid, 
             if not chunk:
                 break
             for frame in parser.feed(chunk):
+                _u_seen = _frame_usage(frame)
+                if _u_seen:
+                    req_set_usage(sid, _u_seen)
                 for ev_name, payload in _translate_frame(frame, trans, req_model, ctx):
                     out = b""
                     if ev_name is not None:
@@ -2804,6 +2916,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         sent = 0
         err = None
+        _prev_tail = b""
         try:
             # HTTP/1.0 上游（回包即关连接）getresponse 后 conn.sock 已为 None，
             # 数据走 resp.fp 照常可读，这里只给还活着的 sock 设空闲超时。
@@ -2813,6 +2926,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 chunk = resp.read(4096)
                 if not chunk:
                     break
+                # usage 帧可能跨 read 边界：只在完整行上解析，尾部留给下一次
+                tail = _prev_tail + chunk
+                cut = tail.rfind(b"\n")
+                if cut >= 0:
+                    _u_seen = _chunk_usage(tail[:cut])
+                    if _u_seen:
+                        req_set_usage(sid, _u_seen)
+                    _prev_tail = tail[cut + 1:]
+                else:
+                    _prev_tail = tail
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                 self.wfile.flush()
                 sent += len(chunk)

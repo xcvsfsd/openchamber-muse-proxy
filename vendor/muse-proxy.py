@@ -34,6 +34,7 @@ import functools
 import http.client
 import http.server
 import json
+import math
 import os
 import socket
 import ssl
@@ -476,13 +477,19 @@ def usage_snapshot():
         u = dict(USAGE)
     p = u.get("prompt") or 0
     c = u.get("cached") or 0
+    miss = max(0, p - c)
+    # 未命中按「全价」、命中按「约 1/10」估：命中部分的额外成本 ≈ miss × 9
+    # （实测冷/温价差 45~70 倍，取 10 倍保守估计，只用于看量级）
+    extra = miss * 9
     return {
         "day": u.get("day") or "",
         "requests": u.get("requests") or 0,
         "cold": u.get("cold") or 0,
-        "prompt": p, "cached": c, "completion": u.get("completion") or 0,
-        "hit_rate": round(c / p * 100, 1) if p else 0.0,
-        "note": "进程内累计，重启清零；冷=该前缀在此账号上首次出现，按全价计费",
+        "prompt": p, "cached": c, "miss": miss, "completion": u.get("completion") or 0,
+        # 不给四舍五入后的值：99.96% 会被前端再取整成 100%，看着像「永远全命中」
+        "hit_rate": (math.floor(c / p * 1000) / 10) if p and c < p else (100.0 if p else 0.0),
+        "wasted_tokens": extra,
+        "note": "进程内累计，重启清零；冷=该前缀在此账号上首次出现按全价计费；wasted≈未命中若全命中可省下的等量 token",
     }
 TRAFFIC_WINDOW = 5.0  # 速率窗口秒（滑动窗口内累计字节，用于 5s 内网速）
 

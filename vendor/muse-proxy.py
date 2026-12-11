@@ -2756,6 +2756,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         sent = 0
         err = None
+        closed_after_done = False
         _prev_tail = b""
         try:
             # HTTP/1.0 上游（回包即关连接）getresponse 后 conn.sock 已为 None，
@@ -2781,8 +2782,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 sent += len(chunk)
                 req_progress(sid, len(chunk))
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
+            # 数据已经全部转发完，最后单独写 chunked 结束块。
+            # 有些客户端（OpenCode）收到 data: [DONE] 就立刻关连接，结束块会撞上
+            # 已关闭的 socket —— 这不是「回复不完整」，不能记成 warn/错误。
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                closed_after_done = True
+                self.close_connection = True
         except (BrokenPipeError, ConnectionResetError) as e:
             err = f"客户端断开({e.__class__.__name__})"
         except Exception as e:
@@ -2797,16 +2805,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             dur = time.time() - t0
             traffic_add(0, sent, via_proxy)  # 下行：实际发给客户端的字节
             if err is None:
+                # closed_after_done：内容已完整发完，只是客户端收完就关了 socket。
+                # 记 ok（面板绿点），不加 error 文案。
                 req_finish(sid, True, sent=sent)
             elif err.startswith("流中断"):
                 req_finish(sid, False, err, sent=sent)
             else:
-                # 客户端提前断开：上游本身正常，记 warn 不计入失败
+                # 真正的流中途断开：上游本身正常，记 warn 不计入失败
                 req_finish(sid, True, err, sent=sent, outcome="warn")
             if err:
                 msg = f"muse-proxy {err}，已发 {sent}B 后断开（本轮回复不完整）"
                 log(f"[{method} {self.path}] [sid {sid}] {msg} 用时 {dur:.2f}s")
                 note_error(self.path, route, msg)
+            elif closed_after_done:
+                log(f"[{method} {self.path}] [sid {sid}] 客户端收完后断开（{sent}B 已全部发完） 用时 {dur:.2f}s")
             else:
                 log(f"[{method} {self.path}] [sid {sid}] 完成 {sent}B 用时 {dur:.2f}s")
             try:

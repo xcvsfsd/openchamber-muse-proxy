@@ -8,10 +8,7 @@
 | 命中 | 去哪 |
 |---|---|
 | `muse*` / `beam*` | 经 `MUSE_PROXY_HTTP` 指定的 HTTP 代理访问 `opencode.ai` |
-| `qwen3.8-flash`（含 `opencode-go/` 前缀） | 转本地网关的 `deepseek-flash` |
-| `qwen3.8-flash`（go 线） | 转 deepseek 走哪家积分：按 `MUSE_PROXY_GO_FLASH_ROUTE`（`qwenwork` / `workbuddy`），面板可热切换。QW 映射 `deepseek-flash`，WB 映射 `deepseek-v4.1-flash[1M]` |
-| `step-5`（go 线） | 按 `MUSE_PROXY_GO_STEP5_ROUTE`：`qwenwork` / `workbuddy` / `stepcode` / `direct`（固定值，不提供热切换） |
-| `/stepfun/v1` 前门 | 按 `MUSE_PROXY_STEP5_ROUTE`，`stepcode` 路线会仿 Step Code 指纹发包 |
+| `qwen3.8-flash`（含 `opencode-go/` 前缀） | 转本地 QW 网关只做透传：保留 `qwen3.8-flash` 这个公开名，由网关按账号列表的选择决定走 QW 还是 WorkBuddy（网关再映射成各自的上游模型名） |
 | 其他 | 直连 `opencode.ai` |
 
 前缀可用 `MUSE_PROXY_MODEL_PREFIXES` 覆盖（逗号分隔）。
@@ -69,10 +66,10 @@
 | `MUSE_PROXY_CTL` | 空 | mihomo/Clash 控制口，换节点与测速用 |
 | `MUSE_PROXY_MODEL_PREFIXES` | `muse,beam` | 走代理的模型前缀 |
 | `MUSE_PROXY_GO_STEP5_ROUTE` | `qwenwork` | go 线 `step-5` 的四档路线（固定，不走面板切换） |
-| `MUSE_PROXY_GO_FLASH_ROUTE` | `qwenwork` | go 线 `qwen3.8-flash` 转 deepseek 走哪家积分，面板「积分后端」可热切换 |
-| `MUSE_PROXY_WB_FLASH_MODEL` | `deepseek-v4.1-flash[1M]` | 走 WorkBuddy 时 qwen3.8-flash 映射的上游模型名 |
+| ~~`MUSE_PROXY_GO_FLASH_ROUTE`~~ | 已删除 | 选路已收归网关 `state.backend`（面板账号列表点选），代理不再读它 |
 | `MUSE_PROXY_QW_GATEWAY` | `http://127.0.0.1:8790` | 本地 OpenAI 兼容网关地址 |
 | `MUSE_PROXY_GW_MIN_INTERVAL` | `0.5` | 网关路线出发错峰（秒），0 关闭；不限制并发 |
+| `MUSE_PROXY_GW_BURST` | `3` | 网关路线的突发额度：前 3 个请求立即放行，之后按上面的间隔排队（纯串行会把并发请求的 5 号拖慢 2 秒） |
 | `MUSE_PROXY_PREFLIGHT` | 开 | 后台节点探活，主流程不等待 |
 | `MUSE_PROXY_STATE_DIR` | `~/.local/state/muse-proxy` | 最近请求与当日用量落盘目录 |
 | `MUSE_PROXY_RECENT_MAX` | `200` | 最近请求保留条数 |

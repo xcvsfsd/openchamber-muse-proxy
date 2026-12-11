@@ -56,12 +56,20 @@ if [ "$HAS_SYSTEMD" -eq 1 ]; then
   [ -f "$UNIT" ] && cp -a "$UNIT" "$UNIT.bak.$TS" && echo "已备份 unit"
   sed -e "s|@BIN@|$BIN|" "$REPO_DIR/scripts/muse-proxy.service.tpl" > "$UNIT"
   systemctl --user daemon-reload
-  systemctl --user enable --now muse-proxy.service
-  if [ "$(loginctl show-user "$USER" 2>/dev/null | grep -c 'Linger=yes' || true)" -eq 0 ]; then
-    echo "提示：未开 linger，开机自启需 sudo loginctl enable-linger $USER"
+  # 双实例保护：若网关(qw-gateway)在托管代理，就不要再启用本单元，
+  # 否则两者会抢 127.0.0.1:8788，谁后起谁 OSError 98 退出、无限重启。
+  if systemctl --user is-active --quiet qw-gateway.service 2>/dev/null \
+     || systemctl --user is-enabled --quiet qw-gateway.service 2>/dev/null; then
+    echo "检测到 qw-gateway 已接管 muse-proxy：本单元保持 disabled，避免抢 8788"
+    systemctl --user disable --now muse-proxy.service >/dev/null 2>&1 || true
+  else
+    systemctl --user enable --now muse-proxy.service
+    if [ "$(loginctl show-user "$USER" 2>/dev/null | grep -c 'Linger=yes' || true)" -eq 0 ]; then
+      echo "提示：未开 linger，开机自启需 sudo loginctl enable-linger $USER"
+    fi
   fi
   sleep 1
-  systemctl --user is-active muse-proxy.service
+  systemctl --user is-active muse-proxy.service || echo "（未由 systemd 托管，属正常：网关会拉起它）"
   echo "== 4/4 健康检查 =="
   curl -s -m 5 http://127.0.0.1:8788/__health | python3 -m json.tool | head -n 12
 else

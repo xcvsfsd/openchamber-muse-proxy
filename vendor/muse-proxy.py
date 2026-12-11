@@ -3,18 +3,18 @@
 源码唯一真相：openchamber-muse-proxy 仓 vendor/muse-proxy.py。
 部署：scripts/install.sh 拷到 ~/.local/bin/muse-proxy 并注册 systemd user 服务。
 
-按请求体里的 model 字段决定上游链路：
+只做两件事：
+
   * model 以 muse / beam 开头 → 经 HTTP 代理（MUSE_PROXY_HTTP，如 127.0.0.1:7897）访问 opencode.ai
-  * go 订阅线（/zen/go 前门，opencode-go 经此进代理）：
-  *   opencode-go/qwen3.8-flash → 固定走本地 QwenWork 网关 deepseek-flash（DeepSeek V4 Flash）；
-  *     只改写发往网关的请求 model，GET /models 仍直连透传，opencode 侧模型特征不动；
- *   opencode-go/step-5 → 只走本地 QwenWork 网关 step-5（与 qwen3.8-flash 同路不同模型）；
- * stepfun 链路（/stepfun/v1 前门）：StepFun (China) step-5 按 STEP5_ROUTE 走（现用 stepcode）；
-  *   stepfun 的 step-5 在 opencode.json 里覆盖 baseURL 走 /stepfun/v1 前门，按 STEP5_ROUTE 路由；
-  *   其中 stepcode 路线同时仿 Step Code 指纹发包：User-Agent、x-step-client、x-step-client-version、
-  *   x-session-id 照 Step-Code 源码拼，去掉 x-opencode-* 等外露头，
-  *   body 缺 stream_options.include_usage 时补上，降低风控概率
-  * 其他模型           → 直连 opencode.ai，完全不受代理节点影响
+  * go 订阅线（/zen/go 前门）的 opencode-go/qwen3.8-flash → 一律转本地 QW 网关的 deepseek。
+      走哪家积分由网关自己的 state.backend 决定（面板账号列表里点选），
+      本代理只做透传不再参与选路。只改写发往网关的请求 model，
+      GET /models 仍直连透传，opencode 侧模型特征不动。
+  * 其他模型 → 直连 opencode.ai，完全不受代理节点影响
+
+step-5 / stepfun / stepcode 链路已于 2026-12-11 整体移除（用户不再使用）。
+需要恢复时见技能或记忆里的「Step Code 反代接法」：鉴权 ~/.stepcode/auth.json、
+必需头 x-step-client / x-step-client-version / x-session-id、三路切换 STEP5_ROUTE。
 
 前缀列表可用环境变量 MUSE_PROXY_MODEL_PREFIXES 覆盖（逗号分隔，默认 muse,beam）。
 
@@ -63,25 +63,6 @@ def _env_list(name: str, default: str) -> list:
 PROXY_PREFIXES = _env_list("MUSE_PROXY_MODEL_PREFIXES", "muse,beam")
 MUSE_PREFIX = PROXY_PREFIXES[0] if PROXY_PREFIXES else "muse"  # /__health 兼容字段
 
-# Step Code 链路：活动额度走这里，直连 api.stepfun.com，不经 7897 代理
-STEP_UPSTREAM = os.environ.get("MUSE_PROXY_STEP_UPSTREAM", "api.stepfun.com")
-# 只有 step-5 / step-3.x-flash / go-qwen3.8-flash 走 Step 链路；其他模型不能误接进来。
-STEP_PREFIXES = _env_list("MUSE_PROXY_STEP_PREFIXES", "step-5,stepfun/step-5,step-3.5-flash,step-3.7-flash,stepfun/step-3.5-flash,stepfun/step-3.7-flash,step-3.5-flash-2603,stepfun/step-3.5-flash-2603,qwen3.8-flash,opencode-go/qwen3.8-flash")
-# Step Flash 系列（3.5/3.7）与 go-qwen3.8-flash 单独映射到 QW 标准档，不走 step-5 额度。
-# 注意：opencode 侧模型特征不动（GET /models 仍直连透传），仅改写发往网关的请求 model。
-STEP_FLASH_PREFIXES = _env_list("MUSE_PROXY_STEP_FLASH_PREFIXES", "step-3.5-flash,step-3.7-flash,stepfun/step-3.5-flash,stepfun/step-3.7-flash,step-3.5-flash-2603,stepfun/step-3.5-flash-2603,qwen3.8-flash,opencode-go/qwen3.8-flash")
-STEP_AUTH_FILE = os.path.expanduser(
-    os.environ.get("MUSE_PROXY_STEP_AUTH_FILE", "~/.stepcode/auth.json"))
-
-# step-5 三路切换（OpenChamber 选 StepFun (China) step-5 时的实际走法）：
-#   official  → step官网api：原样透传客户端的 StepFun Key，直连 api.stepfun.com
-#   stepcode  → stepcode反代：换 Step Code OAuth + 指纹，走活动额度（旧行为）
-#   qwenwork  → qwenwork反代：转给本地 QwenWork 网关，走 QW 每天 100 积分里的 step-5 额度（默认）
-# 改 ~/.config/muse-proxy/env 里 MUSE_PROXY_STEP5_ROUTE 后重启代理生效。
-STEP5_ROUTE = (os.environ.get("MUSE_PROXY_STEP5_ROUTE", "qwenwork") or "qwenwork").strip().lower()
-if STEP5_ROUTE not in ("official", "stepcode", "qwenwork"):
-    STEP5_ROUTE = "qwenwork"
-
 def _parse_gateway(url: str):
     u = urllib.parse.urlsplit(url)
     tls = u.scheme == "https"
@@ -97,9 +78,9 @@ QW_HOST, QW_PORT, QW_TLS = _parse_gateway(QW_GATEWAY)
 QW_HOSTHEADER = (QW_HOST if (QW_TLS and QW_PORT == 443)
                  or (not QW_TLS and QW_PORT == 80)
                  else f"{QW_HOST}:{QW_PORT}")
-# 发给 QW 网关的上游模型名（桌面 2.5.1 实测键就是 step-5；以网关 /v1/models 实测为准）
-QW_STEP5_MODEL = (os.environ.get("MUSE_PROXY_QW_STEP5_MODEL", "step-5") or "step-5").strip()
-# Step Flash 系列 / go-qwen3.8-flash 转 QW 的上游模型名（现用 deepseek-flash；gateway /v1/models 实测键）
+# Step Flash 系列 / go-qwen3.8-flash 转 QW 的上游模型名（现用 deepseek-flash；gateway /v1/models 实测键）。
+# 注意：键 deepseek-flash 背后是 DeepSeek-V4.1-Flash-1017 快照（2026-10-17），
+# 官方 API 没改名，所以键不能写成 deepseek-v4.1-flash-1017（上游会 400）。
 QW_FLASH_MODEL = (os.environ.get("MUSE_PROXY_QW_FLASH_MODEL", "flash") or "flash").strip()
 
 # 网关 API Key：QW 网关要求 Bearer 鉴权。
@@ -118,151 +99,29 @@ def _load_gw_key(env_name: str, file_env: str, default_file: str) -> str:
 QW_API_KEY = _load_gw_key("MUSE_PROXY_QW_API_KEY", "MUSE_PROXY_QW_API_KEY_FILE",
                           "~/.config/muse-proxy/qw-gateway.key")
 
-# WorkBuddy 网关（CodeBuddy domestic，OpenAI 兼容，默认 127.0.0.1:8789）。
-# 本地可信直调：不透传 opencode-go 的 Bearer，由 wb-gateway 自行注入 CodeBuddy 鉴权。
-WB_GATEWAY = (os.environ.get("MUSE_PROXY_WB_GATEWAY", "http://127.0.0.1:8789")
-              or "http://127.0.0.1:8789").rstrip("/")
-WB_HOST, WB_PORT, WB_TLS = _parse_gateway(WB_GATEWAY)
-WB_HOSTHEADER = (WB_HOST if (WB_TLS and WB_PORT == 443)
-                 or (not WB_TLS and WB_PORT == 80)
-                 else f"{WB_HOST}:{WB_PORT}")
-WB_STEP5_MODEL = (os.environ.get("MUSE_PROXY_WB_STEP5_MODEL", "step-5") or "step-5").strip()
-# 网关路线统一表：目前只有 qwenwork，走网关（预留结构，以后加新路线不用改转发逻辑）。
-STEP5_GW = {
-    "qwenwork": {"env": "MUSE_PROXY_QW_GATEWAY", "url": QW_GATEWAY, "host": QW_HOST,
-                 "port": QW_PORT, "tls": QW_TLS, "hostheader": QW_HOSTHEADER, "model": QW_STEP5_MODEL,
-                 "apikey": QW_API_KEY},
-}
-# go 订阅线网关表：qwenwork（QW 免费额度）与 workbuddy（CodeBuddy domestic，本地可信）二选一；
-# stepcode 走复用分支（OAuth+指纹直连 api.stepfun.com），direct 则不拦截、原生走 go 订阅。
+# go 订阅线网关表：只有 QW 一家。选路权在网关（state.backend），本代理只做透传。
 GO_GW = {
     "qwenwork": {"env": "MUSE_PROXY_QW_GATEWAY", "url": QW_GATEWAY, "host": QW_HOST,
                  "port": QW_PORT, "tls": QW_TLS, "hostheader": QW_HOSTHEADER,
                  "apikey": QW_API_KEY, "kind": "qw"},
-    "workbuddy": {"env": "MUSE_PROXY_WB_GATEWAY", "url": WB_GATEWAY, "host": WB_HOST,
-                  "port": WB_PORT, "tls": WB_TLS, "hostheader": WB_HOSTHEADER,
-                  "apikey": "", "kind": "wb"},
 }
 
-# ---- go 订阅线（opencode-go 经 /zen/go/v1）：Qwen3.8 Flash 与 step-5 转 QW 网关 ----
-# StepFun (China) 已废弃 QW 反代、只保留原生 api；go 线独立开关，不再复用 STEP5_ROUTE。
-# step-5 支持 qwenwork | workbuddy | stepcode | direct 四档；
-# qwen3.8-flash 固定走 qwenwork 的 deepseek-flash，保持 opencode 侧模型名/特征不动
-# （仅改写发往网关的请求 model，GET /models 仍直连透传）。
-GO_STEP5_ROUTE = (os.environ.get("MUSE_PROXY_GO_STEP5_ROUTE", "qwenwork") or "qwenwork").strip().lower()
-if GO_STEP5_ROUTE not in ("qwenwork", "workbuddy", "wb", "stepcode", "direct", "official"):
-    GO_STEP5_ROUTE = "qwenwork"
-if GO_STEP5_ROUTE == "wb":
-    GO_STEP5_ROUTE = "workbuddy"
-
-# go 订阅线 qwen3.8-flash 的后端：qwenwork（QW 积分）| workbuddy（WB 积分）。
-# 两家都能接 deepseek：QW 用 deepseek-flash，WB 用 deepseek-v4.1-flash。
-# 面板上点「积分后端」切的就是这一条——它才是日常跑代码的主力。
-GO_FLASH_ROUTE = (os.environ.get("MUSE_PROXY_GO_FLASH_ROUTE", "qwenwork") or "qwenwork").strip().lower()
-if GO_FLASH_ROUTE == "wb":
-    GO_FLASH_ROUTE = "workbuddy"
-if GO_FLASH_ROUTE not in ("qwenwork", "workbuddy"):
-    GO_FLASH_ROUTE = "qwenwork"
-# WB 那边接 deepseek 用哪个模型名（实测列表里是 deepseek-v4.1-flash[1M]）
-WB_FLASH_MODEL = (os.environ.get("MUSE_PROXY_WB_FLASH_MODEL", "deepseek-v4.1-flash[1M]") or "deepseek-v4.1-flash[1M]").strip()
+# ---- go 订阅线（opencode-go 经 /zen/go/v1）：只负责 qwen3.8-flash → deepseek ----
+# step-5 / stepfun / stepcode 链路已于 2026-12-11 整体移除（用户不再使用）。
+# 现在这一层只有两件事：muse/beam 走代理、qwen3.8-flash 转 QW 网关的 deepseek。
+# qwen3.8-flash 一律转 QW 网关。走哪家积分由网关自己的 state.backend 决定，
+# 本代理不再存一份开关避免两边打架。
 GO_QWEN38_PREFIXES = _env_list(
     "MUSE_PROXY_GO_QWEN38_PREFIXES",
-    "qwen3.8-flash,opencode-go/qwen3.8-flash",
+    "deepseek-v4.1-flash,opencode-go/deepseek-v4.1-flash",
 )
-# go 线 step-5 只走 QW 网关（与 qwen3.8-flash 同路不同模型名）。
-GO_STEP5_PREFIXES = _env_list(
-    "MUSE_PROXY_GO_STEP5_PREFIXES",
-    "step-5,opencode-go/step-5",
-)
-
-
-def load_step_token() -> str:
-    t = (os.environ.get("STEP_PLAN_OAUTH_TOKEN") or "").strip()
-    if t:
-        return t
-    try:
-        with open(STEP_AUTH_FILE) as f:
-            d = json.load(f)
-        c = d.get("step", d)
-        return (c.get("access") or "").strip()
-    except Exception:
-        return ""
-
-
-# ---------------- Step Code 指纹仿真 ----------------
-# 依据 Step-Code 源码：
-#  providers/src/utils/pi-user-agent.ts  → User-Agent: stepcode (<os> <release>; <arch>) <client>/<ver>
-#  coding-agent/src/step/trace-headers.ts → x-step-client / x-step-client-version 必带；
-#    发往 api.stepfun.com / api.stepfun.ai 必带 x-session-id
-#  coding-agent/src/step/environment.ts   → x-step-client 默认值 stepcode-cli
-#  step-provider/index.ts                 → chat 在 {base}/v1/chat/completions，
-#    头只有 accept + authorization（User-Agent 由协议适配层统一加）
-def _step_client_version() -> str:
-    v = (os.environ.get("MUSE_PROXY_STEP_CLIENT_VERSION") or "").strip()
-    if v:
-        return v
-    try:
-        import re
-        import subprocess
-        p = subprocess.run(["step", "--version"], capture_output=True, text=True, timeout=5)
-        m = re.search(r"(\d+\.\d+\.\d+)", (p.stdout or "") + (p.stderr or ""))
-        if m:
-            return m.group(1)
-    except Exception:
-        pass
-    return "1.4.2"
-
-
-def _node_platform() -> str:
-    s = sys.platform
-    if s.startswith("win"):
-        return "win32"
-    return "darwin" if s == "darwin" else "linux"
-
-
-def _node_arch() -> str:
-    import platform as _plat
-    m = _plat.machine().lower()
-    if m in ("x86_64", "amd64"):
-        return "x64"
-    if m in ("aarch64", "arm64"):
-        return "arm64"
-    return m or "x64"
-
-
-# 客户端身份：活动额度（桌面端 Step 5 限时免费等）按 x-step-client 放行，
-# 实测 stepcode-cli 会触发 "no active step plan subscription"，stepcode-desktop 才放行。
-# 服务端读这对值决定哪些客户端版本可用专属容量（见 trace-headers 注释）。
-# 可用环境变量 MUSE_PROXY_STEP_CLIENT 覆盖。
-STEP_CLIENT = (os.environ.get("MUSE_PROXY_STEP_CLIENT", "stepcode-desktop") or "stepcode-desktop").strip()
-STEP_CLIENT_VERSION = _step_client_version()
-
-
-def _node_release() -> str:
-    import platform as _plat
-    try:
-        return _plat.release() or "unknown"
-    except Exception:
-        return "unknown"
-
-
-STEP_USER_AGENT = (
-    f"stepcode ({_node_platform()} {_node_release()}; {_node_arch()}) "
-    f"{STEP_CLIENT}/{STEP_CLIENT_VERSION}"
-)
-
-# x-session-id：Step Code 发往自家域名必带。代理收不到真实会话 id，
-# 用固定值（环境可配）模拟一个长期 CLI 会话，比每次随机更像真人。
-def _step_session_id() -> str:
-    v = (os.environ.get("MUSE_PROXY_STEP_SESSION_ID") or "").strip()
-    if v:
-        return v
-    import uuid
-    return uuid.uuid4().hex
-
-
-STEP_SESSION_ID = _step_session_id()
-
+# 这四个名字指的是同一个上游模型（DeepSeek V4.1 Flash，当前 1017 快照）：
+#   · 客户端在 OpenChamber 里看到的是 opencode.ai 目录里的 deepseek-v4.1-flash
+#     （显示名 "DeepSeek V4.1 Flash 1017"）
+#   · 本代理把它截下来转到 3001 网关，网关再映射成上游键 deepseek-flash
+#   · qwen3.8-flash 是旧的对外名，参数与 DeepSeek 不一致，已从列表里隐藏
+# /models 响应里要隐藏的模型（客户端看不到，就不会选到）
+HIDE_MODELS = _env_list("MUSE_PROXY_HIDE_MODELS", "qwen3.8-flash")
 
 def _env_int(name: str, default: int) -> int:
     try:
@@ -278,99 +137,34 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-# 网关路线温和流控：只做请求间隔 pacing（默认 0.5s），把突发并行摊平，
-# 避免 N 个子代理同时开火打爆 WB/QW 上游。只管"出发节奏"，不管并发数
-# （流式长连接不占位；网关自带排队/冷却兜底）。调 0 即关闭。
+# 网关路线温和流控：把突发并行摊平，避免 N 个子代理同时开火打爆 WB/QW 上游。
+# 只管"出发节奏"，不管并发数（流式长连接不占位；网关自带排队/冷却兜底）。
+# 令牌桶：先放行 GW_BURST 个（默认 3），之后每 GW_MIN_INTERVAL 秒补一个。
+# 纯串行间隔会让 5 个并发请求的第 5 个白等 2s，实测首字被拖慢；突发额度
+# 恰好覆盖 OpenCode 一轮里的「主请求 + 标题/小工具」这种小并发。调 0 即关闭。
 GW_MIN_INTERVAL = max(0.0, _env_float("MUSE_PROXY_GW_MIN_INTERVAL", 0.5))
+GW_BURST = max(1, _env_int("MUSE_PROXY_GW_BURST", 3))
 GW_START_LOCK = threading.Lock()
-GW_NEXT_START = 0.0
-
-# step 链路只做防御性流控：不提高并发、不发送后重试、遇认证/限流错误先冷却。
-# 这些配置不影响 muse/beam 老链路。
-STEP_MAX_CONCURRENCY = max(1, _env_int("MUSE_PROXY_STEP_MAX_CONCURRENCY", 1))
-STEP_MIN_INTERVAL = max(0.0, _env_float("MUSE_PROXY_STEP_MIN_INTERVAL", 1.0))
-STEP_QUEUE_TIMEOUT = max(0.0, _env_float("MUSE_PROXY_STEP_QUEUE_TIMEOUT", 30.0))
-STEP_ERROR_COOLDOWN = max(1, _env_int("MUSE_PROXY_STEP_ERROR_COOLDOWN", 300))
-
-STEP_SEMAPHORE = threading.BoundedSemaphore(STEP_MAX_CONCURRENCY)
-STEP_START_LOCK = threading.Lock()
-STEP_NEXT_START = 0.0
-STEP_COOLDOWN_LOCK = threading.Lock()
-STEP_COOLDOWN_UNTIL = 0.0
-STEP_COOLDOWN_STATUS = 0
-STEP_COOLDOWN_REASON = ""
+GW_TAT = 0.0  # 理论出发时间（GCRA）：前 GW_BURST 个立即放行，之后按间隔排队
 
 
-def step_cooldown_active():
-    with STEP_COOLDOWN_LOCK:
-        remaining = max(0.0, STEP_COOLDOWN_UNTIL - time.monotonic())
-        if remaining <= 0:
-            return 0, "", 0.0
-        return STEP_COOLDOWN_STATUS, STEP_COOLDOWN_REASON, remaining
+def gw_wait_start() -> None:
+    """取一个出发槽位：前 GW_BURST 个不等，之后每个间隔放一个。
 
-
-def step_note_upstream_error(status: int, retry_after: str = "") -> None:
-    """step 上游 401/403/429 时进入冷却，避免客户端立刻连环重试。"""
-    if status not in (401, 403, 429):
+    锁只包住记账，不包 sleep；并发线程各自按分配到的槽位等待，
+    不会像旧的串行 sleep 那样把锁占满、让后面的请求排成一长串。
+    """
+    if GW_MIN_INTERVAL <= 0:
         return
-    cooldown = float(STEP_ERROR_COOLDOWN)
-    if status == 429 and retry_after:
-        try:
-            cooldown = max(cooldown, float(retry_after))
-        except (TypeError, ValueError):
-            pass
-    global STEP_COOLDOWN_UNTIL, STEP_COOLDOWN_STATUS, STEP_COOLDOWN_REASON
-    with STEP_COOLDOWN_LOCK:
-        STEP_COOLDOWN_UNTIL = max(STEP_COOLDOWN_UNTIL, time.monotonic() + cooldown)
-        STEP_COOLDOWN_STATUS = status
-        STEP_COOLDOWN_REASON = f"上游返回 {status}，代理暂停 step 请求 {cooldown:.0f}s"
-    log(f"step 上游 {status}，进入冷却 {cooldown:.0f}s")
-
-
-def step_guard_snapshot() -> dict:
-    status, reason, remaining = step_cooldown_active()
-    return {
-        "max_concurrency": STEP_MAX_CONCURRENCY,
-        "min_interval": STEP_MIN_INTERVAL,
-        "queue_timeout": STEP_QUEUE_TIMEOUT,
-        "error_cooldown": STEP_ERROR_COOLDOWN,
-        "cooldown_remaining": round(remaining, 1),
-        "cooldown_status": status,
-        "cooldown_reason": reason,
-    }
-
-
-def _step_guard(fn):
-    """只保护 stepcode 活动额度链路：限制并发、节流，并在冷却期内直接拒绝。
-    official / 网关路线走各自上游的正常限流，这里不拦。"""
-    @functools.wraps(fn)
-    def wrapped(self, method):
-        if STEP5_ROUTE != "stepcode":
-            return fn(self, method)
-        if not self.path.startswith(("/step_plan", "/stepfun")):
-            return fn(self, method)
-        if not STEP_SEMAPHORE.acquire(timeout=STEP_QUEUE_TIMEOUT):
-            msg = f"step 链路繁忙（最多 {STEP_MAX_CONCURRENCY} 个并发），请稍后再试"
-            log(f"[{method} {self.path}] {msg}")
-            self.send_proxy_error(429, msg)
-            return
-        try:
-            status, reason, remaining = step_cooldown_active()
-            if status:
-                msg = f"step 链路冷却中（约 {remaining:.0f}s 后恢复）：{reason}"
-                log(f"[{method} {self.path}] {msg}")
-                self.send_proxy_error(status, msg)
-                return
-            global STEP_NEXT_START
-            with STEP_START_LOCK:
-                wait = STEP_NEXT_START - time.monotonic()
-                if wait > 0:
-                    time.sleep(wait)
-                STEP_NEXT_START = time.monotonic() + STEP_MIN_INTERVAL
-            return fn(self, method)
-        finally:
-            STEP_SEMAPHORE.release()
-    return wrapped
+    global GW_TAT
+    tolerance = (GW_BURST - 1) * GW_MIN_INTERVAL
+    with GW_START_LOCK:
+        now = time.monotonic()
+        tat = max(GW_TAT, now - tolerance)
+        wait = tat - now
+        GW_TAT = tat + GW_MIN_INTERVAL
+    if wait > 0:
+        time.sleep(wait)
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -384,6 +178,10 @@ def _env_flag(name: str, default: bool) -> bool:
 CONNECT_TIMEOUT = _env_int("MUSE_PROXY_CONNECT_TIMEOUT", 8)      # 上游建连(含TLS/隧道)
 BODY_READ_TIMEOUT = _env_int("MUSE_PROXY_BODY_TIMEOUT", 60)      # 读客户端请求体
 FIRST_BYTE_TIMEOUT = _env_int("MUSE_PROXY_FIRST_TIMEOUT", 60)    # 等上游首字节
+# 走本地 qw-gateway(3001) 时单独一个超时：3001 自己等上游首字节是 45s，
+# 超出会自己回 504。8788 这边若还按 60s 等，网关进程卡死时要白等一分钟。
+# 给 50s（45s + 5s 余量），让「网关真的卡死」比「上游慢」更早暴露。
+LOCAL_GW_TIMEOUT = _env_int("MUSE_PROXY_LOCAL_TIMEOUT", 50)
 STREAM_IDLE_TIMEOUT = _env_int("MUSE_PROXY_IDLE_TIMEOUT", 180)   # 流中途两次数据间隔
 
 # 探活在后台线程做，主流程只读缓存、永不等待探活：
@@ -1080,6 +878,12 @@ def prober_loop():
 
 
 # ---------------- 语义判断 ----------------
+def _is_models_path(path: str) -> bool:
+    """判断是不是模型列表请求（/zen/go/v1/models、/stepfun/v1/models 等）。"""
+    p = (path or "").split("?")[0].rstrip("/")
+    return p.endswith("/models")
+
+
 def is_region_error(raw: bytes) -> bool:
     t = raw.decode("utf-8", "replace").lower()
     return "regionerror" in t or "not available in your country" in t
@@ -1124,50 +928,6 @@ def explain_upstream(status: int, raw: bytes) -> str:
 
     tail = f"：{detail[:200]}" if detail else ""
     return f"muse 上游 {status} {why}{hint}{tail}"
-
-
-def explain_step_upstream(status: int, raw: bytes) -> str:
-    """把 step 上游错误翻成 OpenChamber 能直接显示的原因。"""
-    text = raw.decode("utf-8", "replace").strip()
-    detail = ""
-    try:
-        data = json.loads(text)
-        if isinstance(data, dict):
-            err = data.get("error")
-            if isinstance(err, dict):
-                detail = str(err.get("message") or err.get("detail") or err.get("code") or "")
-            elif isinstance(err, str):
-                detail = err
-            detail = detail or str(data.get("message") or data.get("detail") or "")
-    except Exception:
-        detail = text
-    reasons = {
-        400: "请求被 Step 上游拒绝",
-        401: "Step OAuth 无效或已过期",
-        403: "Step 上游拒绝访问",
-        404: "Step 接口或模型不存在",
-        429: "Step 限流或活动额度不足",
-    }
-    why = reasons.get(status, "Step 上游服务异常" if status >= 500 else "Step 上游返回异常")
-    tail = f"：{detail[:500]}" if detail else ""
-    return f"step 上游 {status} {why}{tail}"
-
-
-# ---------------- 协议转换（go 线 QW 网关 / stepcode 反代专用） ----------------
-# opencode 按模型能力选协议：qwen3.8-flash 走 Anthropic /messages，部分走 OpenAI /responses；
-# QW 网关与 stepcode 上游只懂 OpenAI /chat/completions。这里把前两者译成 chat 形状再走原链路，
-# 回包译回客户端要的形状。只覆盖编码助手常用子集（文本/图片/工具调用/流式，thinking 块丢弃）；
-# 结构不支持就 ValueError调用方转 400（绝不默默走原生扣费）。
-#
-# Responses 多轮注意：客户端可能只发增量 input + previous_response_id，
-# 而 chat 上游无状态。这里按 response id 在内存里续 transcript（LRU只存消息不存密钥），
-# id 对不上就按现有 input 继续（降级不断连）。
-
-_RESP_STORE_MAX = 200
-_RESP_STORE_MAX_BYTES = 64 * 1024 * 1024
-_RESP_STORE = {}
-_RESP_STORE_BYTES = 0
-_RESP_STORE_LOCK = threading.Lock()
 
 
 def _resp_store_put(rid, messages):
@@ -1610,7 +1370,9 @@ class _SSEFrames:
     def feed(self, chunk):
         if isinstance(chunk, str):
             chunk = chunk.encode("utf-8", "replace")
-        self.buf += chunk.replace(b"\r\n", b"\n")
+        # 先拼接再统一 CRLF：如果只替换本次 chunk，跨包的 "\r" + "\n"
+        # 会留下一个拆开的 CRLF，导致后续帧永远找不到空行（流卡住）。
+        self.buf = (self.buf + chunk).replace(b"\r\n", b"\n")
         out = []
         while True:
             i = self.buf.find(b"\n\n")
@@ -2021,7 +1783,10 @@ def forward_translated(handler, conn, resp, trans, req_model, want_stream, sid, 
         if conn.sock is not None:
             conn.sock.settimeout(STREAM_IDLE_TIMEOUT)
         while True:
-            chunk = resp.read(4096)
+            # read1：有多少给多少，不凑满 4KB。原来 read(4096) 会把前 4KB
+            # 攒齐才转发，慢流（如 opencode 线）首字因此被压后 0.5~1s，
+            # 看起来像「过了代理就慢很多」。read1 只在 EOF 返回 b""。
+            chunk = resp.read1(65536)
             if not chunk:
                 break
             for frame in parser.feed(chunk):
@@ -2159,26 +1924,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return any(model.startswith(p) or short.startswith(p) for p in PROXY_PREFIXES)
 
     @staticmethod
-    def wants_step(body: bytes) -> bool:
-        """step-5 / step-3.x-flash（含 stepfun/ 前缀）命中 Step 链路，前者走 step-5 额度，后者转 QW 标准档。"""
-        try:
-            data = json.loads(body.decode("utf-8", "replace"))
-        except Exception:
-            return False
-        model = str((data or {}).get("model") or "").lower()
-        short = model.split("/")[-1] if model else ""
-        return model in STEP_PREFIXES or short in STEP_PREFIXES
-
-    @staticmethod
-    def is_step_flash(model: str) -> bool:
-        """Step Flash 系列（3.5/3.7）是否命中 QW 标准档映射。"""
-        m = (model or "").lower()
-        short = m.split("/")[-1] if m else ""
-        return m in STEP_FLASH_PREFIXES or short in STEP_FLASH_PREFIXES
-
-    @staticmethod
     def wants_go_qwen38(body: bytes) -> bool:
-        """go 订阅线 Qwen3.8 Flash：opencode-go/qwen3.8-flash，转 QW 网关 deepseek-flash。"""
+        """go 订阅线主力档：deepseek-v4.1-flash（显示名 DeepSeek V4.1 Flash 1017）
+        截下来转本地 QW 网关，由网关映射成上游键 deepseek-flash。"""
         try:
             data = json.loads(body.decode("utf-8", "replace"))
         except Exception:
@@ -2186,17 +1934,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         model = str((data or {}).get("model") or "").lower()
         short = model.split("/")[-1] if model else ""
         return model in GO_QWEN38_PREFIXES or short in GO_QWEN38_PREFIXES
-
-    @staticmethod
-    def wants_go_step5(body: bytes) -> bool:
-        """go 订阅线 step-5：opencode-go/step-5，走 GO_STEP5_ROUTE（qwenwork/workbuddy/stepcode/direct）。"""
-        try:
-            data = json.loads(body.decode("utf-8", "replace"))
-        except Exception:
-            return False
-        model = str((data or {}).get("model") or "").lower()
-        short = model.split("/")[-1] if model else ""
-        return model in GO_STEP5_PREFIXES or short in GO_STEP5_PREFIXES
 
     @staticmethod
     def model_of(body: bytes) -> str:
@@ -2216,34 +1953,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "proxy": CFG["proxy"],
                 "muse_prefix": MUSE_PREFIX,
                 "model_prefixes": PROXY_PREFIXES,
-                "step": {
-                    "upstream": STEP_UPSTREAM,
-                    "prefixes": STEP_PREFIXES,
-                    "flash_prefixes": STEP_FLASH_PREFIXES,
-                    "route": STEP5_ROUTE,
-                    "note": "stepfun 已废弃 QW 反代（原生 api）；此链路仅遗留兼容",
-                    "qw_gateway": QW_GATEWAY,
-                    "qw_model": QW_STEP5_MODEL,
-                    "qw_flash_model": QW_FLASH_MODEL,
-                    "auth_file": STEP_AUTH_FILE,
-                    "token_ok": bool(load_step_token()),
-                    "client": STEP_CLIENT,
-                    "client_version": STEP_CLIENT_VERSION,
-                    "user_agent": STEP_USER_AGENT,
-                    "session_id": STEP_SESSION_ID,
-                    "guard": step_guard_snapshot(),
-                },
                 "go": {
                     "qwen38_prefixes": GO_QWEN38_PREFIXES,
-                    "qwen38_route": GO_FLASH_ROUTE,
-                    "qwen38_target": (WB_FLASH_MODEL if GO_FLASH_ROUTE == "workbuddy" else QW_FLASH_MODEL),
-                    "step5_prefixes": GO_STEP5_PREFIXES,
-                    "step5_route": GO_STEP5_ROUTE,
-                    "note": "仅拦截POST /chat/completions（QW/stepcode只懂OpenAI协议）；/messages|/responses走原生direct，workbuddy全协议",
+                    "qwen38_route": "qwenwork",
+                    "qwen38_target": QW_FLASH_MODEL,
+                    "note": "只做 qwen3.8-flash → deepseek-flash（实际为 DeepSeek-V4.1-Flash-1017 快照）；后端选择在网关 state.backend",
                     "qw_gateway": QW_GATEWAY,
-                    "qw_step5_model": QW_STEP5_MODEL,
-                    "wb_gateway": WB_GATEWAY,
-                    "wb_step5_model": WB_STEP5_MODEL,
+                    "qw_flash_model": QW_FLASH_MODEL,
                 },
                 "timeouts": {
                     "connect": CONNECT_TIMEOUT,
@@ -2410,59 +2126,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         log(f"单节点测速 {name} = {delay}ms")
         self.send_local_json(200, {"ok": True, "node": name, "delay_ms": delay})
 
-    def handle_go_backend(self, body: bytes) -> None:
-        """POST /__go-backend：切换 go 订阅线 qwen3.8-flash 的后端。
-
-        可选 qwenwork（QW 积分）| workbuddy（WB 积分）。
-        两家都接 deepseek：QW 用 deepseek-flash，WB 用 deepseek-v4.1-flash。
-        两家都用积分但单价/耐用度差很多，用户要按当时情况在面板直接切。
-
-        切换立即生效（GO_FLASH_ROUTE 是模块级变量，每次请求都读），
-        并写回 ~/.config/muse-proxy/env，重启后仍是这个选择。
-        """
-        global GO_FLASH_ROUTE
-        try:
-            data = json.loads(body.decode("utf-8", "replace")) if body else {}
-        except Exception as e:
-            self.send_local_json(400, {"ok": False, "error": "请求体不是合法 JSON：%s" % e})
-            return
-        want = str((data or {}).get("backend") or "").strip().lower()
-        if want == "wb":
-            want = "workbuddy"
-        if want not in ("qwenwork", "workbuddy"):
-            self.send_local_json(400, {"ok": False,
-                "error": "只支持 qwenwork | workbuddy（其它档位仍需改 env 重启）"})
-            return
-        before = GO_FLASH_ROUTE
-        GO_FLASH_ROUTE = want
-        env_path = os.path.expanduser("~/.config/muse-proxy/env")
-        persist = False
-        try:
-            lines = []
-            if os.path.exists(env_path):
-                with open(env_path, encoding="utf-8") as f:
-                    lines = f.read().splitlines()
-            out, hit = [], False
-            for ln in lines:
-                if ln.strip().startswith("MUSE_PROXY_GO_FLASH_ROUTE="):
-                    out.append("MUSE_PROXY_GO_FLASH_ROUTE=" + want)
-                    hit = True
-                else:
-                    out.append(ln)
-            if not hit:
-                out.append("MUSE_PROXY_GO_FLASH_ROUTE=" + want)
-            with open(env_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(out) + "\n")
-            persist = True
-        except Exception as e:
-            log("[go-backend] 写 %s 失败（本次已生效，重启会回原值）：%s" % (env_path, e))
-        log("[go-backend] qwen3.8-flash 后端 %s → %s（持久化=%s）" % (before, want, persist))
-        self.send_local_json(200, {
-            "ok": True, "before": before, "now": want, "persisted": persist,
-            "upstream": (WB_FLASH_MODEL if want == "workbuddy" else QW_FLASH_MODEL),
-            "note": "切换 go 订阅线 qwen3.8-flash 转 deepseek 走哪家；其它模型不受影响。",
-        })
-
     def handle_clash_refresh(self) -> None:
         """POST /__clash-refresh：订阅刷新 + 当前策略组全节点测速，返回最快 TopN。
 
@@ -2591,7 +2254,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---------- 转发 ----------
     def _open(self, route: str, host: str, ctx):
         """建连(TCP+TLS+可选隧道)。route: proxy 经隧道；*-qwenwork 走 QW 本地网关(按 URL 协议)；
-        go-workbuddy 走 WB 本地网关；其余直连 443。"""
+        其余直连 443。"""
         if route == "proxy":
             h, port = (CFG["proxy"].split(":") + ["7897"])[:2]
             conn = http.client.HTTPSConnection(h, int(port), timeout=CONNECT_TIMEOUT, context=ctx)
@@ -2601,17 +2264,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 conn = http.client.HTTPSConnection(QW_HOST, QW_PORT, timeout=CONNECT_TIMEOUT, context=ctx)
             else:
                 conn = http.client.HTTPConnection(QW_HOST, QW_PORT, timeout=CONNECT_TIMEOUT)
-        elif route == "go-workbuddy":
-            if WB_TLS:
-                conn = http.client.HTTPSConnection(WB_HOST, WB_PORT, timeout=CONNECT_TIMEOUT, context=ctx)
-            else:
-                conn = http.client.HTTPConnection(WB_HOST, WB_PORT, timeout=CONNECT_TIMEOUT)
         else:
             conn = http.client.HTTPSConnection(host, 443, timeout=CONNECT_TIMEOUT, context=ctx)
         conn.connect()
         return conn
 
-    @_step_guard
     def forward(self, method: str):
         t0 = time.time()
 
@@ -2623,14 +2280,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_proxy_error(400, f"请求体读取失败：{e}")
                 return
             self.handle_switch(body)
-            return
-        if self.path == "/__go-backend" and method == "POST":
-            try:
-                _b = self.read_body()
-            except Exception as e:
-                self.send_proxy_error(400, f"请求体读取失败：{e}")
-                return
-            self.handle_go_backend(_b)
             return
         if self.path == "/__probe-now" and method == "POST":
             self.handle_probe_now()
@@ -2660,36 +2309,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_proxy_error(400, msg)
             return
 
-        is_step_path = self.path.startswith(("/step_plan", "/stepfun"))
-        is_step_model = self.wants_step(body)
+        # step-5 / stepfun / stepcode 链路已移除（2026-12-11）：本代理只做
+        # muse/beam 走代理、qwen3.8-flash 转 QW 网关 deepseek 两件事。
         model = self.model_of(body)
-        if is_step_path and method not in ("GET", "HEAD", "OPTIONS") and not is_step_model:
-            msg = "本地 step 链路只允许 step-5 / Step Flash（3.5/3.7），已拒绝其他模型"
-            log(f"[{method} {self.path}] {msg}（model={model or '-'}）")
-            note_error(self.path, "step", msg)
-            req_oneshot(method, self.path, model, "step", False, msg)
-            self.send_proxy_error(400, msg)
-            return
-        is_step = is_step_model or is_step_path
         client_model = model  # 客户端请求里写的（会话）模型，面板独立一列
-        # go 订阅线（/zen/go）：独立于 stepfun 遗留链路；stepfun 已原生，此处仅处理 go。
-        # qwen3.8-flash 固定走 qwenwork 的 deepseek-flash；step-5 走 GO_STEP5_ROUTE 四档。
+
+        # 已下线/已隐藏的对外名直接拒绝，说明该改成什么。
+        # 不能放它走直连——那样会悄悄走 opencode 订阅额度，还跟 DeepSeek 参数对不上。
+        if method == "POST" and model and HIDE_MODELS:
+            _short = model.split("/")[-1].lower()
+            if model.lower() in {h.lower() for h in HIDE_MODELS} or _short in {h.lower() for h in HIDE_MODELS}:
+                _alt = GO_QWEN38_PREFIXES[0] if GO_QWEN38_PREFIXES else "deepseek-v4.1-flash"
+                msg = (f"模型 {model} 已下线（它与 DeepSeek 的参数/能力不一致）。"
+                       f"请改用 {_alt}（显示名 DeepSeek V4.1 Flash 1017）。")
+                log(f"[{method} {self.path}] {msg}")
+                note_error(self.path, "blocked-model", msg)
+                req_oneshot(method, self.path, model, "blocked-model", False, msg)
+                self.send_proxy_error(400, msg)
+                return
+
         is_go_path = self.path.startswith("/zen/go")
         is_go_qwen38 = is_go_path and self.wants_go_qwen38(body)
-        is_go_step5 = is_go_path and self.wants_go_step5(body)
-        is_go = is_go_qwen38 or is_go_step5
-        if is_go:
-            is_step = False  # go 线独占，不进 stepfun 遗留分支
-        # 协议转换判定（go 线 QW 网关 / stepcode 专用）：opencode 按模型能力选协议
+        is_go = is_go_qwen38
+        # 协议转换判定（go 线 QW 网关专用）：opencode 按模型能力选协议
         # （qwen3.8-flash 走 Anthropic /messages，部分走 OpenAI /responses），
-        # QW 网关与 stepcode 上游只懂 OpenAI /chat/completions。这里先记下要翻译，
+        # 网关只懂 OpenAI /chat/completions。这里先记下要翻译，
         # 后面把 body 译成 chat 形状再走原链路回包译回客户端要的形状。
         # 译不动就 400（绝不默默走原生扣费）。
         trans = None
         trans_req_model = model
         trans_stream = False
         trans_req_messages = None
-        if (is_go_qwen38 or (is_go_step5 and GO_STEP5_ROUTE in ("qwenwork", "stepcode"))) and method == "POST":
+        if is_go_qwen38 and method == "POST":
             if self.path.endswith("/chat/completions"):
                 trans = None
             elif self.path.endswith("/messages"):
@@ -2697,10 +2348,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif self.path.endswith("/responses"):
                 trans = "responses"
         # 协议门：译不动的形状才走原生 direct（否则上游 404 透回客户端看到 not found）。
-        # workbuddy 全协议支持（/messages 已实测 200）保持拦截。
         if trans is None and is_go and method == "POST" and not self.path.endswith("/chat/completions"):
-            if is_go_qwen38 or (is_go_step5 and GO_STEP5_ROUTE in ("qwenwork", "stepcode")):
-                is_go_qwen38, is_go_step5, is_go = False, False, False
+            is_go_qwen38, is_go = False, False
         if trans is not None:
             try:
                 _td = json.loads(body.decode("utf-8", errors="replace")) if body else {}
@@ -2736,106 +2385,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 req_oneshot(method, self.path, model, "go-trans", False, msg)
                 self.send_proxy_error(400, msg)
                 return
-        via_proxy = self.wants_proxy(body) and not is_step and not is_go
+        via_proxy = self.wants_proxy(body) and not is_go
         # 没配 MUSE_PROXY_HTTP 时不要拿空 host 去 set_tunnel：直接按直连走，
         # 并在启动日志/健康检查里标明「未配置代理」，避免莫名其妙的建连失败。
         if via_proxy and not CFG["proxy"]:
             via_proxy = False
-        # step-5 三路：official / stepcode / qwenwork（见文件头 STEP5_ROUTE，遗留兼容）
-        is_stepcode = is_step and STEP5_ROUTE == "stepcode"
-        gw = STEP5_GW.get(STEP5_ROUTE) if is_step else None
-        is_stepgw = gw is not None
         # go 路由解析
-        go_route, go_gw, is_go_gw, go_wb = "", None, False, False
-        is_go_stepcode = False
+        go_route, go_gw, is_go_gw = "", None, False
         if is_go_qwen38:
-            # qwen3.8-flash 才是日常主力（转 deepseek），按 GO_FLASH_ROUTE 选后端
-            if GO_FLASH_ROUTE == "workbuddy":
-                go_route = "go-workbuddy"
-                go_gw = GO_GW.get("workbuddy")
-                is_go_gw = go_gw is not None
-                go_wb = True
-            else:
-                go_route = "go-qwenwork"
-                go_gw = GO_GW.get("qwenwork")
-                is_go_gw = go_gw is not None
-        elif is_go_step5:
-            if GO_STEP5_ROUTE == "stepcode":
-                is_go_stepcode = True
-                go_route = "go-stepcode"
-            elif GO_STEP5_ROUTE in ("workbuddy",):
-                go_route = "go-workbuddy"
-                go_gw = GO_GW.get("workbuddy")
-                is_go_gw = go_gw is not None
-                go_wb = True
-            elif GO_STEP5_ROUTE == "direct":
-                go_route = "go-direct"
-            else:
-                go_route = "go-qwenwork"
-                go_gw = GO_GW.get("qwenwork")
-                is_go_gw = go_gw is not None
-        if is_go_stepcode:
-            is_stepcode = True  # 复用 stepcode 鉴权/头逻辑（OAuth+指纹直连 api.stepfun.com）
+            # qwen3.8-flash 一律转 QW 网关；走哪家积分由网关按 state.backend 决定
+            go_route = "go-qwenwork"
+            go_gw = GO_GW.get("qwenwork")
+            is_go_gw = go_gw is not None
         if is_go:
             route = go_route or "go-direct"
             if is_go_gw and go_gw is not None:
                 upstream = go_gw["host"]
-            elif is_go_stepcode:
-                upstream = STEP_UPSTREAM
             else:
                 upstream = CFG["upstream"]
         else:
-            route = f"step-{STEP5_ROUTE}" if is_step else ("proxy" if via_proxy else "direct")
-            upstream = gw["host"] if is_stepgw else (STEP_UPSTREAM if is_step else CFG["upstream"])
+            route = "proxy" if via_proxy else "direct"
+            upstream = CFG["upstream"]
         log(f"[{method} {self.path}] 收到 {len(body)}B → {route}({upstream})")
         traffic_add(len(body), 0, via_proxy)  # 上行：收到请求体即记
 
-        # step 链路：body 先整理（缺才补，不覆盖客户端原值）
-        if is_step and method == "POST" and body:
-            try:
-                _data = json.loads(body.decode("utf-8", "replace"))
-                if isinstance(_data, dict) and isinstance(_data.get("messages"), list):
-                    # 上游只认裸模型名：stepfun/step-5 → step-5
-                    _m = str(_data.get("model") or "")
-                    if "/" in _m:
-                        _data["model"] = _m.split("/")[-1]
-                    if is_stepgw:
-                        # 网关只认自己的上游模型名：step-5 走 step-5 额度，Flash 系列转 QW 标准档
-                        if self.is_step_flash(_m):
-                            _data["model"] = QW_FLASH_MODEL
-                        else:
-                            _data["model"] = gw["model"]
-                    model = str(_data.get("model") or model)  # 日志/健康检查显示真实上游模型名
-                    _so = _data.get("stream_options")
-                    if not isinstance(_so, dict):
-                        _data["stream_options"] = {"include_usage": True}
-                    else:
-                        _so.setdefault("include_usage", True)
-                    body = json.dumps(_data, ensure_ascii=False).encode()
-            except Exception:
-                pass
-
-        # go 订阅线 body 整理（仅网关/stepcode 路由；direct 原样透传、不碰 body，
+        # go 订阅线 body 整理（仅网关路由；direct 原样透传、不碰 body，
         # 保持 opencode-go 全名与原生行为一致）。
         # （GET /models 不进此分支，仍直连透传，模型元数据原样）。
-        if is_go and method == "POST" and body and (is_go_gw or is_go_stepcode):
+        # 注意：这里只剥掉 "opencode-go/" 前缀，保留 qwen3.8-flash 这个公开名不动，
+        # 由网关按 state.backend 决定发 QW 还是 WB（网关再映射成各自的上游模型名）。
+        if is_go and method == "POST" and body and is_go_gw:
             try:
                 _g = json.loads(body.decode("utf-8", "replace"))
                 if isinstance(_g, dict) and isinstance(_g.get("messages"), list):
                     _gm = str(_g.get("model") or "")
                     _gshort = _gm.split("/")[-1] if _gm else ""
                     _g["model"] = _gshort or _gm
-                    if is_go_gw and go_gw is not None:
-                        if is_go_qwen38:
-                            # qwen3.8-flash：按当前后端选上游模型名
-                            _g["model"] = WB_FLASH_MODEL if go_wb else QW_FLASH_MODEL
-                        elif self.is_step_flash(_gshort):
-                            _g["model"] = QW_FLASH_MODEL
-                        elif go_wb:
-                            _g["model"] = WB_STEP5_MODEL
-                        else:
-                            _g["model"] = QW_STEP5_MODEL
-                    # go-stepcode：模型裸名即可（step-5），由 stepcode 头逻辑鉴权
                     model = str(_g.get("model") or model)
                     _so = _g.get("stream_options")
                     if not isinstance(_so, dict):
@@ -2846,59 +2431,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        # 新前门 /stepfun/v1/... → 上游 /v1/...（official 与网关都是 OpenAI 形状）；
+        # 网关前门 → 上游 /v1/...（都是 OpenAI 形状）；
         # 网关路线下也做同样剥离。
         up_path = self.path
-        if is_step and self.path.startswith("/stepfun"):
-            up_path = self.path[len("/stepfun"):] or "/"
-        elif is_stepgw and self.path.startswith("/step_plan"):
-            up_path = self.path[len("/step_plan"):] or "/"
-        elif is_go and self.path.startswith("/zen/go"):
-            # go 线经网关/stepcode 时剥掉 /zen/go 前门，直调上游 /v1/...；
-            # go-direct 不进此分支（is_go_gw 与 is_go_stepcode 皆假时 up_path 保持原样直连）。
-            if is_go_gw or is_go_stepcode:
+        if is_go and self.path.startswith("/zen/go"):
+            # go 线经网关时剥掉 /zen/go 前门，直调上游 /v1/...；
+            # go-direct 不进此分支（is_go_gw 为假时 up_path 保持原样直连）。
+            if is_go_gw:
                 up_path = self.path[len("/zen/go"):] or "/"
         if trans is not None:
             # 翻译后的 body 一律走网关 /v1/chat/completions（翻译时已定好形状）。
             up_path = "/v1/chat/completions"
 
-        # 网关路线先 pacing：突发请求按间隔放行，避免并行打爆上游风控。
-        if (is_stepgw or is_go_gw) and GW_MIN_INTERVAL > 0:
-            with GW_START_LOCK:
-                global GW_NEXT_START
-                wait = GW_NEXT_START - time.monotonic()
-                if wait > 0:
-                    time.sleep(wait)
-                GW_NEXT_START = time.monotonic() + GW_MIN_INTERVAL
+        # 网关路线先 pacing：突发请求按令牌桶放行，避免并行打爆上游风控。
+        if is_go_gw:
+            gw_wait_start()
 
         # 网关路线再做一次 TCP 可达检查，连不上就明说，不让请求干等。
-        _tcp_gw, _tcp_label = None, ""
-        if is_stepgw:
-            _tcp_gw, _tcp_label = gw, f"step-5 当前走 {STEP5_ROUTE} 网关（{gw['url']}）"
-        elif is_go_gw and go_gw is not None:
-            if go_wb:
-                _tcp_gw, _tcp_label = go_gw, f"go-step5 当前走 workbuddy 网关（{go_gw['url']}）"
-            else:
-                _tcp_gw, _tcp_label = go_gw, f"go 模型当前走 qwenwork 网关（{go_gw['url']}）"
-        if _tcp_gw is not None:
+        if is_go_gw and go_gw is not None:
+            _tcp_label = "qwen3.8-flash 当前走千问办公网关"
             try:
                 import socket as _sock
-                _s = _sock.create_connection((_tcp_gw["host"], _tcp_gw["port"]), timeout=3)
+                _s = _sock.create_connection((go_gw["host"], go_gw["port"]), timeout=3)
                 _s.close()
             except Exception as e:
-                if go_wb:
-                    msg = (f"{_tcp_label}，但连不上：{e}。"
-                           "先把 wb-gateway 拉起来（systemctl --user start wb-gateway），"
-                           "或切路线：~/.config/muse-proxy/env 里加 MUSE_PROXY_GO_STEP5_ROUTE=qwenwork|workbuddy|stepcode|direct 后重启 muse-proxy")
-                elif is_go:
-                    msg = (f"{_tcp_label}，但连不上：{e}。"
-                           "先把 qw-gateway 跑起来，或切路线：~/.config/muse-proxy/env 里改 "
-                           "MUSE_PROXY_GO_STEP5_ROUTE=qwenwork|workbuddy|stepcode|direct 后重启 muse-proxy")
-                else:
-                    msg = (f"{_tcp_label}，但连不上：{e}。"
-                           "先把网关跑起来，或切路线：~/.config/muse-proxy/env 里改 "
-                           "MUSE_PROXY_STEP5_ROUTE=official|stepcode|qwenwork 后重启 muse-proxy"
-                           f"（当前路线网关地址由 {_tcp_gw['env']} 决定）")
+                msg = (f"{_tcp_label}（{go_gw['url']}），但连不上：{e}。"
+                       "先把 qw-gateway 跑起来")
                 log(f"[{method} {self.path}] {msg}")
                 note_error(self.path, route, msg)
                 req_oneshot(method, self.path, model, route, False, msg)
@@ -2906,54 +2464,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
 
         ctx = ssl.create_default_context()
-        if is_stepcode:
-            # step 只走严格白名单，避免把 OpenCode 的 x-client-request-id、
-            # x-session-affinity、x-title 等引擎特征头带给上游。
-            token = load_step_token()
-            if not token:
-                msg = ("step 链路缺 token：本机没有 ~/.stepcode/auth.json，"
-                       "且环境变量 STEP_PLAN_OAUTH_TOKEN 为空；"
-                       "去有 Step Code 的机器上 `step login` 后把 auth.json 拷过来，"
-                       "或在 ~/.config/muse-proxy/env 里加 STEP_PLAN_OAUTH_TOKEN=<step.access> 后重启代理")
-                log(f"[{method} {self.path}] {msg}")
-                note_error(self.path, "step", msg)
-                req_oneshot(method, self.path, model, "step", False, msg)
-                self.send_proxy_error(500, msg)
-                return
+        if is_go_gw and go_gw is not None:
             headers = {
-                "Host": upstream,
-                "Authorization": f"Bearer {token}",
-                "User-Agent": STEP_USER_AGENT,
-                "x-step-client": STEP_CLIENT,
-                "x-step-client-version": STEP_CLIENT_VERSION,
-                "x-session-id": STEP_SESSION_ID,
+                "Host": go_gw["hostheader"],
                 "Accept": "application/json",
             }
+            if go_gw.get("apikey"):
+                headers["Authorization"] = f"Bearer {go_gw['apikey']}"
             if body or method in ("POST", "PUT", "PATCH"):
                 headers["Content-Type"] = self.headers.get("Content-Type") or "application/json"
-        elif is_step or is_go_gw:
-            if is_step and STEP5_ROUTE == "official":
-                # 官网直连：原样透传客户端的 StepFun Key，只换 Host。
-                _drop = {"host", "connection", "proxy-connection", "content-length", "transfer-encoding"}
-                headers = {}
-                for k, v in self.headers.items():
-                    lk = k.lower()
-                    if lk in _drop:
-                        continue
-                    headers[k] = v
-                headers["Host"] = upstream
-            else:
-                # 网关路线：最小白名单，不把客户端 Key 和引擎特征头带给网关；
-                # 需要 Key 的网关（如 QW）带自己的 Bearer，wb 本地可信不带。
-                _gh = go_gw if is_go_gw and go_gw is not None else gw
-                headers = {
-                    "Host": _gh["hostheader"],
-                    "Accept": "application/json",
-                }
-                if _gh.get("apikey"):
-                    headers["Authorization"] = f"Bearer {_gh['apikey']}"
-                if body or method in ("POST", "PUT", "PATCH"):
-                    headers["Content-Type"] = self.headers.get("Content-Type") or "application/json"
+            # opencode 线路需要会话 id 才能路由：8788 收到后必须原样带给 3001，
+            # 否则网关转给 opencode.ai 时缺头，直接 400 MissingSessionID。
+            _sess = self.headers.get("x-opencode-session-id") or self.headers.get("x-opencode-session")
+            if _sess:
+                headers["x-opencode-session"] = _sess
+                if self.headers.get("x-opencode-session-id"):
+                    headers["x-opencode-session-id"] = self.headers.get("x-opencode-session-id")
         else:
             # muse / 直连：原样透传，只换 Host（老行为不变）。
             _drop = {"host", "connection", "proxy-connection", "content-length", "transfer-encoding"}
@@ -3007,26 +2533,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         session=oc_session)  # 从这里起算一条在用请求；下面所有错误返回前都要先注销
         while True:
             attempts += 1
-            stage = "建连" if via_proxy else ("step建连" if is_step else "直连建连")
+            stage = "建连" if via_proxy else "直连建连"
             req_stage(sid, "建连中", route)
             conn = None
             request_started = False
             try:
                 conn = self._open(route, upstream, ctx)
                 log(f"[{method} {self.path}] [sid {sid}] 上游已连接({time.time() - t0:.2f}s) "
-                    f"{'经' + CFG['proxy'] if via_proxy else (route + '直连:' + upstream if (is_step or is_go) else '直连')}")
+                    f"{'经' + CFG['proxy'] if via_proxy else (route + '直连:' + upstream if is_go else '直连')}")
                 req_mark_connect(sid)
                 req_stage(sid, "等上游首字节")
                 stage = "等待上游首字节"
-                conn.sock.settimeout(FIRST_BYTE_TIMEOUT)
+                # 走本地 3001 时用它自己的超时（更短，见 LOCAL_GW_TIMEOUT 注释）
+                conn.sock.settimeout(LOCAL_GW_TIMEOUT if is_go_gw else FIRST_BYTE_TIMEOUT)
                 request_started = True  # 一旦调用 request，就可能已被上游接收，不能再盲重试
                 conn.request(method, up_path, body=body or None, headers=headers)
                 resp = conn.getresponse()
                 req_set_account(sid, resp.getheader("X-Gateway-Account") or "")
                 req_mark_up(sid)
-                if is_stepcode and resp.status in (401, 403, 429):
-                    step_note_upstream_error(resp.status, resp.getheader("Retry-After") or "")
             except Exception as e:
+                # 请求已经发出（哪怕只是一部分）：换节点/降级直连重发都会让上游
+                # 把整段上下文再跑一遍，等于双倍 token。这里直接报错，交给客户端决定。
+                if via_proxy and request_started:
+                    timeout_s = FIRST_BYTE_TIMEOUT if stage == "等待上游首字节" else CONNECT_TIMEOUT
+                    msg = (f"muse-proxy {stage}失败：{e}（{timeout_s}s 内无数据；"
+                           f"请求可能已被上游接收，为避免重复扣 token 不自动重发）")
+                    log(f"[{method} {self.path}] [sid {sid}] {msg}")
+                    note_error(self.path, route, msg)
+                    try:
+                        if conn:
+                            conn.close()
+                    except Exception:
+                        pass
+                    req_finish(sid, False, msg)
+                    self.send_proxy_error(504 if stage == "等待上游首字节" else 502, msg)
+                    return
                 if attempts == 1:
                     if via_proxy and AUTOSWITCH:
                         node = switch_node(exclude=(switched,) if switched else ())
@@ -3039,7 +2580,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 pass
                             continue
                     elif not via_proxy:
-                        if (is_step or is_go_gw or is_go_stepcode) and request_started:
+                        if is_go_gw and request_started:
                             # 请求可能已到上游：超时/断流都不自动重发，避免重复扣额度或触发风控
                             log(f"[{method} {self.path}] [sid {sid}] {stage}失败({e})，请求可能已发出，{route} 不自动重试")
                         else:
@@ -3079,13 +2620,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         self.send_proxy_error(502, msg)
                         return
                 else:
-                    timeout_s = FIRST_BYTE_TIMEOUT if stage == "等待上游首字节" else CONNECT_TIMEOUT
+                    timeout_s = (LOCAL_GW_TIMEOUT if is_go_gw else FIRST_BYTE_TIMEOUT) if stage == "等待上游首字节" else CONNECT_TIMEOUT
                     hint = ""
                     if len(body) >= 1024 * 1024:
                         hint = f"；请求体{len(body) / 1024 / 1024:.1f}MB，会话过长，先 /compact 压缩或新开会话再试"
                     elif len(body) >= 300 * 1024:
                         hint = f"；请求体{len(body) // 1024}KB偏大，卡死反复出现就先压缩会话"
-                    retry_note = "请求可能已发出，未自动重试" if (is_step or is_go_gw or is_go_stepcode) and request_started else "已自动重试1次仍失败"
+                    # 走本地网关超时：多半是 3001 进程卡死/未响应，给出更准的排查方向
+                    if is_go_gw and stage == "等待上游首字节":
+                        hint = "；本地网关 3001 未在 {}s 内回包，检查 qw-gateway 是否卡死（systemctl --user restart qw-gateway）".format(timeout_s) + hint
+                    retry_note = "请求可能已发出，未自动重试" if is_go_gw and request_started else "已自动重试1次仍失败"
                     msg = (f"muse-proxy {stage}失败：{e}"
                            f"（{timeout_s}s 内上游无数据则为上游/节点卡住，{retry_note}{hint}）")
                     log(f"[{method} {self.path}] [sid {sid}] {msg}")
@@ -3122,27 +2666,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         log(f"[{method} {self.path}] [sid {sid}] 响应头 {resp.status} ({time.time() - t0:.2f}s) "
             f"{route}")
 
-        # step 非 2xx 明确返回原因，避免 OpenChamber 只看到原始错误体或一直等待。
-        if is_step and resp.status >= 400:
-            try:
-                raw = resp.read(65536)
-            except Exception:
-                raw = b""
-            # stepcode 有专属错误码解释；official / 网关路线走通用解释。
-            msg = explain_step_upstream(resp.status, raw) if is_stepcode else explain_upstream(resp.status, raw)
-            _auth_gw = gw if is_stepgw else (go_gw if is_go_gw else None)
-            if _auth_gw is not None and resp.status == 401:
-                msg += f"（{route} 网关鉴权失败：检查网关侧登录态/API Key，网关地址 {_auth_gw['url']}）"
-            log(f"[{method} {self.path}] [sid {sid}] {msg}")
-            note_error(self.path, route, msg)
-            try:
-                conn.close()
-            except Exception:
-                pass
-            req_finish(sid, False, msg)
-            self.send_proxy_error(resp.status, msg)
-            return
-
         # 3) 其他上游错误也翻成人话
         if via_proxy and resp.status >= 400:
             try:
@@ -3169,6 +2692,56 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 pass
             return
 
+        # 模型列表：过滤掉已废弃/参数不一致的对外名（默认隐藏 qwen3.8-flash），
+        # 否则客户端还会在下拉里看到它、选了却和 DeepSeek 参数对不上。
+        # 只处理 JSON 列表（/models 是小包，整读后一次性回）。
+        if method == "GET" and _is_models_path(self.path) and HIDE_MODELS and resp.status == 200:
+            raw = b""
+            try:
+                raw = resp.read(4 * 1024 * 1024)
+                j = json.loads(raw.decode("utf-8", "replace"))
+                items = j.get("data") if isinstance(j, dict) else None
+                if isinstance(items, list):
+                    hide = {h.lower() for h in HIDE_MODELS}
+                    kept = []
+                    for m in items:
+                        if not isinstance(m, dict):
+                            kept.append(m); continue
+                        mid = str(m.get("id") or "")
+                        short = mid.split("/")[-1].lower()
+                        if mid.lower() in hide or short in hide:
+                            continue
+                        kept.append(m)
+                    j["data"] = kept
+                    raw = json.dumps(j, ensure_ascii=False).encode()
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                self.wfile.flush()
+                req_finish(sid, True, sent=len(raw))
+                return
+            except Exception as e:
+                # 解析失败就退回原样透传，不能因为过滤把列表弄坏
+                log(f"[{method} {self.path}] /models 过滤失败({e.__class__.__name__}: {e})，原样返回")
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self.send_response(resp.status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                self.wfile.flush()
+                req_finish(sid, True, sent=len(raw))
+                return
+
         self.send_response(resp.status)
         for k, v in resp.getheaders():
             if k.lower() in ("transfer-encoding", "connection", "content-length", "keep-alive"):
@@ -3190,7 +2763,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if conn.sock is not None:
                 conn.sock.settimeout(STREAM_IDLE_TIMEOUT)
             while True:
-                chunk = resp.read(4096)
+                # read1：有多少转发多少，首字不再等 4KB 攒满（见翻译链路同样注释）。
+                chunk = resp.read1(65536)
                 if not chunk:
                     break
                 # usage 帧可能跨 read 边界：只在完整行上解析，尾部留给下一次
@@ -3214,18 +2788,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             # 流中途断：绝不能默默补正常结束，否则客户端会一直等。
             err = f"流中断({e.__class__.__name__}: {e})"
-            if is_step and "text/event-stream" in (resp.getheader("Content-Type") or "").lower():
-                payload = json.dumps({
-                    "error": {
-                        "type": "muse_proxy_stream_error",
-                        "message": f"step 上游流中断：{e}",
-                    }
-                }, ensure_ascii=False).encode()
-                try:
-                    self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(payload), payload))
-                    self.wfile.flush()
-                except Exception:
-                    pass
             self.close_connection = True
             try:
                 self.connection.shutdown(socket.SHUT_RDWR)
@@ -3280,14 +2842,13 @@ def main() -> None:
     atexit.register(lambda: (save_recent(force=True), save_usage()))
     srv = Server(("127.0.0.1", CFG["port"]), Handler)
     _px = f"{'/'.join(PROXY_PREFIXES)}* 经 {CFG['proxy']}" if CFG["proxy"] else f"{'/'.join(PROXY_PREFIXES)}* 直连（未配置 MUSE_PROXY_HTTP）"
-    log(f"muse-proxy 监听 127.0.0.1:{CFG['port']} → {CFG['upstream']}（{_px}，其他直连；go-step5 走 {GO_STEP5_ROUTE}，go-qwen38 走 qwenwork/deepseek-flash）")
+    log(f"muse-proxy 监听 127.0.0.1:{CFG['port']} → {CFG['upstream']}（{_px}，其他直连；qwen3.8-flash → QW 网关 deepseek）")
     log(f"超时 建连{CONNECT_TIMEOUT}s 请求体{BODY_READ_TIMEOUT}s 首字节{FIRST_BYTE_TIMEOUT}s 流空闲{STREAM_IDLE_TIMEOUT}s")
     if PREFLIGHT:
         t = threading.Thread(target=prober_loop, name="prober", daemon=True)
         t.start()
         log(f"后台探活线程已启动（每{PROBE_INTERVAL}s，握手{PREFLIGHT_TIMEOUT}s），主流程不等待探活")
     log(f"换节点 {'开' if AUTOSWITCH else '关'}(控制口 {CTL})")
-    log(f"step 流控 并发{STEP_MAX_CONCURRENCY} 最小间隔{STEP_MIN_INTERVAL:g}s 排队{STEP_QUEUE_TIMEOUT:g}s 错误冷却{STEP_ERROR_COOLDOWN}s")
     log(f"历史落盘 {STATE_DIR}（最近请求 {RECENT_MAX} 条）")
 
     # 兜底落盘：正常路径每条请求结束都会写（按 3 秒合并），这里防的是

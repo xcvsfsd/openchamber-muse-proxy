@@ -9,7 +9,8 @@
 |---|---|
 | `muse*` / `beam*` | 经 `MUSE_PROXY_HTTP` 指定的 HTTP 代理访问 `opencode.ai` |
 | `qwen3.8-flash`（含 `opencode-go/` 前缀） | 转本地网关的 `deepseek-flash` |
-| `step-5`（go 线） | 按 `MUSE_PROXY_GO_STEP5_ROUTE`：`qwenwork` / `workbuddy` / `stepcode` / `direct` |
+| `qwen3.8-flash`（go 线） | 转 deepseek 走哪家积分：按 `MUSE_PROXY_GO_FLASH_ROUTE`（`qwenwork` / `workbuddy`），面板可热切换。QW 映射 `deepseek-flash`，WB 映射 `deepseek-v4.1-flash[1M]` |
+| `step-5`（go 线） | 按 `MUSE_PROXY_GO_STEP5_ROUTE`：`qwenwork` / `workbuddy` / `stepcode` / `direct`（固定值，不提供热切换） |
 | `/stepfun/v1` 前门 | 按 `MUSE_PROXY_STEP5_ROUTE`，`stepcode` 路线会仿 Step Code 指纹发包 |
 | 其他 | 直连 `opencode.ai` |
 
@@ -67,7 +68,9 @@
 | `MUSE_PROXY_HTTP` | 空 | 走代理的出口，`host:port` |
 | `MUSE_PROXY_CTL` | 空 | mihomo/Clash 控制口，换节点与测速用 |
 | `MUSE_PROXY_MODEL_PREFIXES` | `muse,beam` | 走代理的模型前缀 |
-| `MUSE_PROXY_GO_STEP5_ROUTE` | `qwenwork` | go 线 `step-5` 的四档路线 |
+| `MUSE_PROXY_GO_STEP5_ROUTE` | `qwenwork` | go 线 `step-5` 的四档路线（固定，不走面板切换） |
+| `MUSE_PROXY_GO_FLASH_ROUTE` | `qwenwork` | go 线 `qwen3.8-flash` 转 deepseek 走哪家积分，面板「积分后端」可热切换 |
+| `MUSE_PROXY_WB_FLASH_MODEL` | `deepseek-v4.1-flash[1M]` | 走 WorkBuddy 时 qwen3.8-flash 映射的上游模型名 |
 | `MUSE_PROXY_QW_GATEWAY` | `http://127.0.0.1:8790` | 本地 OpenAI 兼容网关地址 |
 | `MUSE_PROXY_GW_MIN_INTERVAL` | `0.5` | 网关路线出发错峰（秒），0 关闭；不限制并发 |
 | `MUSE_PROXY_PREFLIGHT` | 开 | 后台节点探活，主流程不等待 |

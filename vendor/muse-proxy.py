@@ -154,6 +154,17 @@ if GO_STEP5_ROUTE not in ("qwenwork", "workbuddy", "wb", "stepcode", "direct", "
     GO_STEP5_ROUTE = "qwenwork"
 if GO_STEP5_ROUTE == "wb":
     GO_STEP5_ROUTE = "workbuddy"
+
+# go 订阅线 qwen3.8-flash 的后端：qwenwork（QW 积分）| workbuddy（WB 积分）。
+# 两家都能接 deepseek：QW 用 deepseek-flash，WB 用 deepseek-v4.1-flash。
+# 面板上点「积分后端」切的就是这一条——它才是日常跑代码的主力。
+GO_FLASH_ROUTE = (os.environ.get("MUSE_PROXY_GO_FLASH_ROUTE", "qwenwork") or "qwenwork").strip().lower()
+if GO_FLASH_ROUTE == "wb":
+    GO_FLASH_ROUTE = "workbuddy"
+if GO_FLASH_ROUTE not in ("qwenwork", "workbuddy"):
+    GO_FLASH_ROUTE = "qwenwork"
+# WB 那边接 deepseek 用哪个模型名（实测列表里是 deepseek-v4.1-flash[1M]）
+WB_FLASH_MODEL = (os.environ.get("MUSE_PROXY_WB_FLASH_MODEL", "deepseek-v4.1-flash[1M]") or "deepseek-v4.1-flash[1M]").strip()
 GO_QWEN38_PREFIXES = _env_list(
     "MUSE_PROXY_GO_QWEN38_PREFIXES",
     "qwen3.8-flash,opencode-go/qwen3.8-flash",
@@ -2224,7 +2235,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 },
                 "go": {
                     "qwen38_prefixes": GO_QWEN38_PREFIXES,
-                    "qwen38_target": QW_FLASH_MODEL,
+                    "qwen38_route": GO_FLASH_ROUTE,
+                    "qwen38_target": (WB_FLASH_MODEL if GO_FLASH_ROUTE == "workbuddy" else QW_FLASH_MODEL),
                     "step5_prefixes": GO_STEP5_PREFIXES,
                     "step5_route": GO_STEP5_ROUTE,
                     "note": "仅拦截POST /chat/completions（QW/stepcode只懂OpenAI协议）；/messages|/responses走原生direct，workbuddy全协议",
@@ -2399,16 +2411,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_local_json(200, {"ok": True, "node": name, "delay_ms": delay})
 
     def handle_go_backend(self, body: bytes) -> None:
-        """POST /__go-backend：切换 go 订阅线 step-5 的后端。
+        """POST /__go-backend：切换 go 订阅线 qwen3.8-flash 的后端。
 
         可选 qwenwork（QW 积分）| workbuddy（WB 积分）。
-        两家都用积分，但单价与耐用度差很多，用户需要按当时情况在面板直接切，
-        而不是改 env 再重启代理。
+        两家都接 deepseek：QW 用 deepseek-flash，WB 用 deepseek-v4.1-flash。
+        两家都用积分但单价/耐用度差很多，用户要按当时情况在面板直接切。
 
-        切换立即生效（GO_STEP5_ROUTE 是模块级变量，每次请求路由解析都会读），
+        切换立即生效（GO_FLASH_ROUTE 是模块级变量，每次请求都读），
         并写回 ~/.config/muse-proxy/env，重启后仍是这个选择。
         """
-        global GO_STEP5_ROUTE
+        global GO_FLASH_ROUTE
         try:
             data = json.loads(body.decode("utf-8", "replace")) if body else {}
         except Exception as e:
@@ -2421,8 +2433,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_local_json(400, {"ok": False,
                 "error": "只支持 qwenwork | workbuddy（其它档位仍需改 env 重启）"})
             return
-        before = GO_STEP5_ROUTE
-        GO_STEP5_ROUTE = want
+        before = GO_FLASH_ROUTE
+        GO_FLASH_ROUTE = want
         env_path = os.path.expanduser("~/.config/muse-proxy/env")
         persist = False
         try:
@@ -2432,22 +2444,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     lines = f.read().splitlines()
             out, hit = [], False
             for ln in lines:
-                if ln.strip().startswith("MUSE_PROXY_GO_STEP5_ROUTE="):
-                    out.append("MUSE_PROXY_GO_STEP5_ROUTE=" + want)
+                if ln.strip().startswith("MUSE_PROXY_GO_FLASH_ROUTE="):
+                    out.append("MUSE_PROXY_GO_FLASH_ROUTE=" + want)
                     hit = True
                 else:
                     out.append(ln)
             if not hit:
-                out.append("MUSE_PROXY_GO_STEP5_ROUTE=" + want)
+                out.append("MUSE_PROXY_GO_FLASH_ROUTE=" + want)
             with open(env_path, "w", encoding="utf-8") as f:
                 f.write("\n".join(out) + "\n")
             persist = True
         except Exception as e:
             log("[go-backend] 写 %s 失败（本次已生效，重启会回原值）：%s" % (env_path, e))
-        log("[go-backend] step-5 后端 %s → %s（持久化=%s）" % (before, want, persist))
+        log("[go-backend] qwen3.8-flash 后端 %s → %s（持久化=%s）" % (before, want, persist))
         self.send_local_json(200, {
             "ok": True, "before": before, "now": want, "persisted": persist,
-            "note": "只影响 go 订阅线的 step-5；qwen3.8-flash 始终走 QW。",
+            "upstream": (WB_FLASH_MODEL if want == "workbuddy" else QW_FLASH_MODEL),
+            "note": "切换 go 订阅线 qwen3.8-flash 转 deepseek 走哪家；其它模型不受影响。",
         })
 
     def handle_clash_refresh(self) -> None:
@@ -2736,9 +2749,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         go_route, go_gw, is_go_gw, go_wb = "", None, False, False
         is_go_stepcode = False
         if is_go_qwen38:
-            go_route = "go-qwenwork"
-            go_gw = GO_GW.get("qwenwork")
-            is_go_gw = go_gw is not None
+            # qwen3.8-flash 才是日常主力（转 deepseek），按 GO_FLASH_ROUTE 选后端
+            if GO_FLASH_ROUTE == "workbuddy":
+                go_route = "go-workbuddy"
+                go_gw = GO_GW.get("workbuddy")
+                is_go_gw = go_gw is not None
+                go_wb = True
+            else:
+                go_route = "go-qwenwork"
+                go_gw = GO_GW.get("qwenwork")
+                is_go_gw = go_gw is not None
         elif is_go_step5:
             if GO_STEP5_ROUTE == "stepcode":
                 is_go_stepcode = True
@@ -2806,7 +2826,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     _gshort = _gm.split("/")[-1] if _gm else ""
                     _g["model"] = _gshort or _gm
                     if is_go_gw and go_gw is not None:
-                        if is_go_qwen38 or self.is_step_flash(_gshort):
+                        if is_go_qwen38:
+                            # qwen3.8-flash：按当前后端选上游模型名
+                            _g["model"] = WB_FLASH_MODEL if go_wb else QW_FLASH_MODEL
+                        elif self.is_step_flash(_gshort):
                             _g["model"] = QW_FLASH_MODEL
                         elif go_wb:
                             _g["model"] = WB_STEP5_MODEL

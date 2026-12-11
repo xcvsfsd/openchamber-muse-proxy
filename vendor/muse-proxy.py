@@ -2398,6 +2398,58 @@ class Handler(http.server.BaseHTTPRequestHandler):
         log(f"单节点测速 {name} = {delay}ms")
         self.send_local_json(200, {"ok": True, "node": name, "delay_ms": delay})
 
+    def handle_go_backend(self, body: bytes) -> None:
+        """POST /__go-backend：切换 go 订阅线 step-5 的后端。
+
+        可选 qwenwork（QW 积分）| workbuddy（WB 积分）。
+        两家都用积分，但单价与耐用度差很多，用户需要按当时情况在面板直接切，
+        而不是改 env 再重启代理。
+
+        切换立即生效（GO_STEP5_ROUTE 是模块级变量，每次请求路由解析都会读），
+        并写回 ~/.config/muse-proxy/env，重启后仍是这个选择。
+        """
+        global GO_STEP5_ROUTE
+        try:
+            data = json.loads(body.decode("utf-8", "replace")) if body else {}
+        except Exception as e:
+            self.send_local_json(400, {"ok": False, "error": "请求体不是合法 JSON：%s" % e})
+            return
+        want = str((data or {}).get("backend") or "").strip().lower()
+        if want == "wb":
+            want = "workbuddy"
+        if want not in ("qwenwork", "workbuddy"):
+            self.send_local_json(400, {"ok": False,
+                "error": "只支持 qwenwork | workbuddy（其它档位仍需改 env 重启）"})
+            return
+        before = GO_STEP5_ROUTE
+        GO_STEP5_ROUTE = want
+        env_path = os.path.expanduser("~/.config/muse-proxy/env")
+        persist = False
+        try:
+            lines = []
+            if os.path.exists(env_path):
+                with open(env_path, encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            out, hit = [], False
+            for ln in lines:
+                if ln.strip().startswith("MUSE_PROXY_GO_STEP5_ROUTE="):
+                    out.append("MUSE_PROXY_GO_STEP5_ROUTE=" + want)
+                    hit = True
+                else:
+                    out.append(ln)
+            if not hit:
+                out.append("MUSE_PROXY_GO_STEP5_ROUTE=" + want)
+            with open(env_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(out) + "\n")
+            persist = True
+        except Exception as e:
+            log("[go-backend] 写 %s 失败（本次已生效，重启会回原值）：%s" % (env_path, e))
+        log("[go-backend] step-5 后端 %s → %s（持久化=%s）" % (before, want, persist))
+        self.send_local_json(200, {
+            "ok": True, "before": before, "now": want, "persisted": persist,
+            "note": "只影响 go 订阅线的 step-5；qwen3.8-flash 始终走 QW。",
+        })
+
     def handle_clash_refresh(self) -> None:
         """POST /__clash-refresh：订阅刷新 + 当前策略组全节点测速，返回最快 TopN。
 
@@ -2558,6 +2610,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_proxy_error(400, f"请求体读取失败：{e}")
                 return
             self.handle_switch(body)
+            return
+        if self.path == "/__go-backend" and method == "POST":
+            try:
+                _b = self.read_body()
+            except Exception as e:
+                self.send_proxy_error(400, f"请求体读取失败：{e}")
+                return
+            self.handle_go_backend(_b)
             return
         if self.path == "/__probe-now" and method == "POST":
             self.handle_probe_now()

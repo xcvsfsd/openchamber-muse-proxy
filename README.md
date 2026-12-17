@@ -8,8 +8,9 @@
 | 命中 | 去哪 |
 |---|---|
 | `muse*` / `beam*` | 经 `MUSE_PROXY_HTTP` 指定的 HTTP 代理访问 `opencode.ai` |
-| `qwen3.8-flash`（含 `opencode-go/` 前缀） | 转本地 QW 网关只做透传：保留 `qwen3.8-flash` 这个公开名，由网关按账号列表的选择决定走 QW 还是 WorkBuddy（网关再映射成各自的上游模型名） |
-| 其他 | 直连 `opencode.ai` |
+| 所有 `/zen/go` chat/responses/messages（opencode-go 的模型） | 一律先转本地 `qw-gateway(3001)`：flash 走积分池，其余由网关透传并记账（面板可见）；网关需要出网时回跳 `8788/__upstream/...` |
+| 真正出网 | `muse*` / `beam*` 经出口代理访问 `opencode.ai`；其他直连 |
+| `GET /zen/go/models` 等非 chat 请求 | 直连 `opencode.ai` 透传，模型元数据原样 |
 
 前缀可用 `MUSE_PROXY_MODEL_PREFIXES` 覆盖（逗号分隔）。
 

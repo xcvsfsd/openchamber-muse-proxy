@@ -5,12 +5,12 @@
 
 只做两件事：
 
-  * model 以 muse / beam 开头 → 经 HTTP 代理（MUSE_PROXY_HTTP，如 127.0.0.1:7897）访问 opencode.ai
-  * go 订阅线（/zen/go 前门）的 opencode-go/qwen3.8-flash → 一律转本地 QW 网关的 deepseek。
-      走哪家积分由网关自己的 state.backend 决定（面板账号列表里点选），
-      本代理只做透传不再参与选路。只改写发往网关的请求 model，
-      GET /models 仍直连透传，opencode 侧模型特征不动。
-  * 其他模型 → 直连 opencode.ai，完全不受代理节点影响
+  * /zen/go 的 chat/responses/messages（opencode-go 的全部模型）→ 一律先转本地
+      qw-gateway(3001)：flash 走积分池，其余模型由网关透传并记账（面板可见）。
+      网关需要走真正上游时回跳 /__upstream/...（跳过网关路由）。
+  * 真正出网时：model 以 muse / beam 开头 → 经 HTTP 代理（MUSE_PROXY_HTTP，
+      如 127.0.0.1:7897）访问 opencode.ai；其他模型直连。
+      GET /models 等非 chat 请求不进网关，仍直连透传，模型元数据原样。
 
 step-5 / stepfun / stepcode 链路已于 2026-12-11 整体移除（用户不再使用）。
 需要恢复时见技能或记忆里的「Step Code 反代接法」：鉴权 ~/.stepcode/auth.json、
@@ -2259,7 +2259,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             h, port = (CFG["proxy"].split(":") + ["7897"])[:2]
             conn = http.client.HTTPSConnection(h, int(port), timeout=CONNECT_TIMEOUT, context=ctx)
             conn.set_tunnel(host, 443)
-        elif route in ("step-qwenwork", "go-qwenwork"):
+        elif route in ("step-qwenwork", "go-qwenwork", "go-gateway"):
             if QW_TLS:
                 conn = http.client.HTTPSConnection(QW_HOST, QW_PORT, timeout=CONNECT_TIMEOUT, context=ctx)
             else:
@@ -2271,6 +2271,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def forward(self, method: str):
         t0 = time.time()
+
+        # 网关回跳（/__upstream/...）：剥掉前缀，跳过网关路由，直接走上游。
+        # 只给 qw-gateway 用，避免「8788 → 3001 → 8788」自循环。
+        # 必须在下面的 /__ 本地端点判断之前处理。
+        force_upstream = False
+        if self.path.startswith("/__upstream/"):
+            force_upstream = True
+            self.path = self.path[len("/__upstream"):]
 
         # 本地运维端点（只监听 127.0.0.1，给 OpenChamber 插件调的，不转发上游）
         if self.path == "/__switch" and method == "POST":
@@ -2330,6 +2338,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         is_go_path = self.path.startswith("/zen/go")
         is_go_qwen38 = is_go_path and self.wants_go_qwen38(body)
+        # opencode-go 的 chat/responses/messages 一律先交给 3001 网关记账/选路；
+        # 网关再回跳 /__upstream 走真正上游（muse/beam 需要地区代理）。
+        is_go_chat = is_go_path and method == "POST" and any(
+            self.path.endswith(s) for s in ("/chat/completions", "/responses", "/messages"))
+        is_go_gw_any = is_go_chat and not force_upstream
         is_go = is_go_qwen38
         # 协议转换判定（go 线 QW 网关专用）：opencode 按模型能力选协议
         # （qwen3.8-flash 走 Anthropic /messages，部分走 OpenAI /responses），
@@ -2385,24 +2398,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 req_oneshot(method, self.path, model, "go-trans", False, msg)
                 self.send_proxy_error(400, msg)
                 return
-        via_proxy = self.wants_proxy(body) and not is_go
+        via_proxy = self.wants_proxy(body) and not is_go and not is_go_gw_any
         # 没配 MUSE_PROXY_HTTP 时不要拿空 host 去 set_tunnel：直接按直连走，
         # 并在启动日志/健康检查里标明「未配置代理」，避免莫名其妙的建连失败。
         if via_proxy and not CFG["proxy"]:
             via_proxy = False
         # go 路由解析
         go_route, go_gw, is_go_gw = "", None, False
-        if is_go_qwen38:
-            # qwen3.8-flash 一律转 QW 网关；走哪家积分由网关按 state.backend 决定
-            go_route = "go-qwenwork"
+        if is_go_gw_any:
+            # 所有 opencode-go 模型都先过 3001：flash 走积分池，其余由网关透传并记账
+            go_route = "go-qwenwork" if is_go_qwen38 else "go-gateway"
             go_gw = GO_GW.get("qwenwork")
             is_go_gw = go_gw is not None
-        if is_go:
+        if is_go_gw and go_gw is not None:
+            route = go_route
+            upstream = go_gw["host"]
+        elif is_go:
             route = go_route or "go-direct"
-            if is_go_gw and go_gw is not None:
-                upstream = go_gw["host"]
-            else:
-                upstream = CFG["upstream"]
+            upstream = CFG["upstream"]
         else:
             route = "proxy" if via_proxy else "direct"
             upstream = CFG["upstream"]
@@ -2434,7 +2447,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # 网关前门 → 上游 /v1/...（都是 OpenAI 形状）；
         # 网关路线下也做同样剥离。
         up_path = self.path
-        if is_go and self.path.startswith("/zen/go"):
+        if is_go_gw and self.path.startswith("/zen/go"):
             # go 线经网关时剥掉 /zen/go 前门，直调上游 /v1/...；
             # go-direct 不进此分支（is_go_gw 为假时 up_path 保持原样直连）。
             if is_go_gw:
@@ -2549,7 +2562,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 request_started = True  # 一旦调用 request，就可能已被上游接收，不能再盲重试
                 conn.request(method, up_path, body=body or None, headers=headers)
                 resp = conn.getresponse()
-                req_set_account(sid, resp.getheader("X-Gateway-Account") or "")
+                req_set_account(sid, urllib.parse.unquote(resp.getheader("X-Gateway-Account") or ""))
                 req_mark_up(sid)
             except Exception as e:
                 # 请求已经发出（哪怕只是一部分）：换节点/降级直连重发都会让上游
@@ -2607,7 +2620,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         conn.sock.settimeout(FIRST_BYTE_TIMEOUT)
                         conn.request(method, self.path, body=body or None, headers=headers)
                         resp = conn.getresponse()
-                        req_set_account(sid, resp.getheader("X-Gateway-Account") or "")
+                        req_set_account(sid, urllib.parse.unquote(resp.getheader("X-Gateway-Account") or ""))
                         req_mark_up(sid)
                         req_stage(sid, "等上游首字节", "direct")
                         log(f"[{method} {self.path}] 上游已连接({time.time() - t0:.2f}s) 直连(降级)")
@@ -2854,7 +2867,7 @@ def main() -> None:
     atexit.register(lambda: (save_recent(force=True), save_usage()))
     srv = Server(("127.0.0.1", CFG["port"]), Handler)
     _px = f"{'/'.join(PROXY_PREFIXES)}* 经 {CFG['proxy']}" if CFG["proxy"] else f"{'/'.join(PROXY_PREFIXES)}* 直连（未配置 MUSE_PROXY_HTTP）"
-    log(f"muse-proxy 监听 127.0.0.1:{CFG['port']} → {CFG['upstream']}（{_px}，其他直连；qwen3.8-flash → QW 网关 deepseek）")
+    log(f"muse-proxy 监听 127.0.0.1:{CFG['port']} → {CFG['upstream']}（{_px}；所有 /zen/go chat 先过 qw-gateway 3001，muse/beam 经代理出口）")
     log(f"超时 建连{CONNECT_TIMEOUT}s 请求体{BODY_READ_TIMEOUT}s 首字节{FIRST_BYTE_TIMEOUT}s 流空闲{STREAM_IDLE_TIMEOUT}s")
     if PREFLIGHT:
         t = threading.Thread(target=prober_loop, name="prober", daemon=True)

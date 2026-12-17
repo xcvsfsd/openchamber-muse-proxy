@@ -1,5 +1,5 @@
-// plugin service：只在 OpenChamber 主机上跑，代理 qw-gateway 的管理 API。
-// 面板永远不直接连 3001；3001 已改为只监听 127.0.0.1，局域网客户端只能走 OpenChamber。
+// plugin service：只在 OpenChamber 主机上跑，代理 qw-gateway（127.0.0.1:8788）的管理 API。
+// 面板不直连网关；由宿主 service 经回环取数，端口以 ~/.config/qw-gateway/env 为准。
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,9 +12,9 @@ if (!port || !token) {
   process.exit(1);
 }
 
-// 网关端口以 ~/.config/qw-gateway/env 为准；连不上就退回 3001。
+// 网关端口以 ~/.config/qw-gateway/env 为准；缺省回落 8788。
 const readGatewayBase = () => {
-  let gatewayPort = 3001;
+  let gatewayPort = 8788;
   try {
     const home = process.env.HOME || os.homedir();
     const raw = readFileSync(path.join(home, '.config', 'qw-gateway', 'env'), 'utf8');
@@ -85,9 +85,8 @@ const pickAccount = (a) => ({
 
 async function overview() {
   try {
-    const [state, go, proxy] = await Promise.all([
+    const [state, proxy] = await Promise.all([
       getJson('/admin/api/state'),
-      getJson('/admin/api/go'),
       getJson('/admin/api/proxy'),
     ]);
     return {
@@ -101,14 +100,6 @@ async function overview() {
         manualPrimaryStatus: state.manualPrimaryStatus,
         cooling: state.cooling,
         accounts: Array.isArray(state.accounts) ? state.accounts.map(pickAccount) : [],
-      },
-      go: {
-        ok: go.ok,
-        error: go.error,
-        keyHint: go.keyHint,
-        windows: go.windows,
-        cachedAt: go.cachedAt,
-        stale: go.stale,
       },
       node: {
         ok: proxy.ok,
@@ -128,9 +119,6 @@ async function overview() {
 
 // 面板 → /gw?path=/admin/api/...：只放行管理 API，POST 原样转发。
 const ALLOW = new Set([
-  '/admin/api/state',
-  '/admin/api/go',
-  '/admin/api/proxy',
   '/admin/api/account/refresh',
   '/admin/api/account/primary',
   '/admin/api/account/delete',
@@ -168,9 +156,8 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const method = req.method === 'POST' ? 'POST' : 'GET';
-    // 刷新全部额度、换线、反代都要真打上游，给足时间
-    const timeout =
-      base === '/admin/api/quota/refresh-all' || base === '/admin/api/account/pick-richest' ? 180000 : 90000;
+    // 刷新全部额度可能真打上游，给足时间
+    const timeout = base === '/admin/api/quota/refresh-all' ? 180000 : 90000;
     let body;
     if (method === 'POST') {
       try {

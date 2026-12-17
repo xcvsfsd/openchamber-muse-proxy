@@ -97,7 +97,7 @@ button.pri{background:#b3542e;border-color:#b3542e;color:#fff}
     <h3>1 · 代理出口 / 控制口（host:port，清空=直连）</h3>
     <div class="row"><label class="lbl" for="pxHttp">出口</label><span class="grow"><input id="pxHttp" type="text" /></span><button id="pxHttpSave">保存</button></div>
     <div class="row"><label class="lbl" for="pxCtl">控制口</label><span class="grow"><input id="pxCtl" type="text" /></span><button id="pxCtlSave">保存</button></div>
-    <div class="row"><span class="mstat">保存后自动重启代理生效（约 10 秒）。</span></div>
+    <div class="row"><span class="mstat">保存后立即生效。</span></div>
   </div>
   <div class="sec" id="sec-qw">
     <h3>2 · 千问授权（OAuth）</h3>

@@ -1,7 +1,7 @@
 {
   "name": "openchamber-muse-proxy",
-  "version": "0.63.0",
-  "description": "本地分流反代：只把 deepseek flash 转 qw-gateway（3001），muse/beam 走出口代理，其他模型直连；OpenChamber 状态区展示反代节点/账号/Go 额度",
+  "version": "0.66.1",
+  "description": "OpenChamber 插件：qw-gateway 反代状态区（节点/千问账号/切 opencode）与管理面板（代理出口/千问 OAuth）",
   "private": true,
   "type": "module",
   "license": "MIT",

@@ -8,8 +8,9 @@
 | 命中 | 去哪 |
 |---|---|
 | `muse*` / `beam*` | 经 `MUSE_PROXY_HTTP` 指定的 HTTP 代理访问 `opencode.ai` |
-| 所有 `/zen/go` chat/responses/messages（opencode-go 的模型） | 一律先转本地 `qw-gateway(3001)`：flash 走积分池，其余由网关透传并记账（面板可见）；网关需要出网时回跳 `8788/__upstream/...` |
-| 真正出网 | `muse*` / `beam*` 经出口代理访问 `opencode.ai`；其他直连 |
+| `deepseek-v4.1-flash` / `deepseek-flash` | 转本地 `qw-gateway(3001)`，走千问积分池（或面板切到 Go 订阅） |
+| `muse*` / `beam*` | 经出口代理访问 `opencode.ai` |
+| 其他模型（glm/kimi/qwen/minimax/step/subq…） | 直连 `opencode.ai`，不经过 3001 |
 | `GET /zen/go/models` 等非 chat 请求 | 直连 `opencode.ai` 透传，模型元数据原样 |
 
 前缀可用 `MUSE_PROXY_MODEL_PREFIXES` 覆盖（逗号分隔）。
@@ -37,7 +38,14 @@
   `recent.json` / `usage.json`），重启后继续累计，网关重启面板不会再从零开始。
   `MUSE_PROXY_STATE_DIR` 换目录，`MUSE_PROXY_RECENT_MAX` 改保留条数（默认 200）。
   写盘按 3 秒合并；退出时（含 SIGTERM）兜底再写一次。
-- 面板在 `http://127.0.0.1:3001/`（qw-gateway 的反代面板），本扩展 `contributes: {}` 不再注册 UI
+- qw-gateway 已删除 3001 自带页面，只保留 `/admin/api/*` 与 `/v1/*`（只做 deepseek flash）。
+  OpenChamber 扩展有两块：
+  - **状态区**（`contributes.statusSection`，源码 `src/status/main.ts`，产物 `status/`）：节点名 +
+    换线/重启/刷新额度/管理按钮（反代按钮已移除）、千问账号（切主力/刷新/删除二次确认）、opencode
+    Go 额度（切线路/刷新）；标题栏 ↻ 刷新全部余额+Go，底部「上次刷新 HH:mm:ss」。
+  - **管理面板**（`contributes.panel`，源码 `src/panel/main.ts`，产物 `panel/`，rail 图标或状态区
+    「管理」按钮进入）：只放代理出口与控制口、千问 OAuth 授权。面板密码、小模型已移除。
+  数据由 host service（`service/main.js`）经回环读取 3001；改完 `bun run build`。
 
 ## 安装
 

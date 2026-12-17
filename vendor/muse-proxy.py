@@ -5,9 +5,9 @@
 
 只做两件事：
 
-  * /zen/go 的 chat/responses/messages（opencode-go 的全部模型）→ 一律先转本地
-      qw-gateway(3001)：flash 走积分池，其余模型由网关透传并记账（面板可见）。
-      网关需要走真正上游时回跳 /__upstream/...（跳过网关路由）。
+  * /zen/go 的 deepseek flash（deepseek-v4.1-flash / deepseek-flash）→ 转本地
+      qw-gateway(3001)，走积分池或面板选定的 Go 订阅线路。
+      muse/beam 经出口代理直连 opencode.ai；其它模型全部直连，不经过网关。
   * 真正出网时：model 以 muse / beam 开头 → 经 HTTP 代理（MUSE_PROXY_HTTP，
       如 127.0.0.1:7897）访问 opencode.ai；其他模型直连。
       GET /models 等非 chat 请求不进网关，仍直连透传，模型元数据原样。
@@ -113,7 +113,7 @@ GO_GW = {
 # 本代理不再存一份开关避免两边打架。
 GO_QWEN38_PREFIXES = _env_list(
     "MUSE_PROXY_GO_QWEN38_PREFIXES",
-    "deepseek-v4.1-flash,opencode-go/deepseek-v4.1-flash",
+    "deepseek-v4.1-flash,deepseek-flash,opencode-go/deepseek-v4.1-flash,opencode-go/deepseek-flash",
 )
 # 这四个名字指的是同一个上游模型（DeepSeek V4.1 Flash，当前 1017 快照）：
 #   · 客户端在 OpenChamber 里看到的是 opencode.ai 目录里的 deepseek-v4.1-flash
@@ -1957,7 +1957,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "qwen38_prefixes": GO_QWEN38_PREFIXES,
                     "qwen38_route": "qwenwork",
                     "qwen38_target": QW_FLASH_MODEL,
-                    "note": "只做 qwen3.8-flash → deepseek-flash（实际为 DeepSeek-V4.1-Flash-1017 快照）；后端选择在网关 state.backend",
+                    "note": "只做 deepseek flash → 3001 反代；muse/beam 走出口代理，其余模型直连",
                     "qw_gateway": QW_GATEWAY,
                     "qw_flash_model": QW_FLASH_MODEL,
                 },
@@ -2342,7 +2342,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # 网关再回跳 /__upstream 走真正上游（muse/beam 需要地区代理）。
         is_go_chat = is_go_path and method == "POST" and any(
             self.path.endswith(s) for s in ("/chat/completions", "/responses", "/messages"))
-        is_go_gw_any = is_go_chat and not force_upstream
+        # 反代只做 deepseek flash：其它 go 模型一律直连（muse/beam 经出口代理），
+        # 不再送 3001 记账/选路。
+        is_go_gw_any = is_go_chat and not force_upstream and is_go_qwen38
         is_go = is_go_qwen38
         # 协议转换判定（go 线 QW 网关专用）：opencode 按模型能力选协议
         # （qwen3.8-flash 走 Anthropic /messages，部分走 OpenAI /responses），
@@ -2406,8 +2408,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # go 路由解析
         go_route, go_gw, is_go_gw = "", None, False
         if is_go_gw_any:
-            # 所有 opencode-go 模型都先过 3001：flash 走积分池，其余由网关透传并记账
-            go_route = "go-qwenwork" if is_go_qwen38 else "go-gateway"
+            # 只有 deepseek flash 过 3001（走积分池）；其它模型不经过网关。
+            go_route = "go-qwenwork"
             go_gw = GO_GW.get("qwenwork")
             is_go_gw = go_gw is not None
         if is_go_gw and go_gw is not None:
@@ -2867,7 +2869,7 @@ def main() -> None:
     atexit.register(lambda: (save_recent(force=True), save_usage()))
     srv = Server(("127.0.0.1", CFG["port"]), Handler)
     _px = f"{'/'.join(PROXY_PREFIXES)}* 经 {CFG['proxy']}" if CFG["proxy"] else f"{'/'.join(PROXY_PREFIXES)}* 直连（未配置 MUSE_PROXY_HTTP）"
-    log(f"muse-proxy 监听 127.0.0.1:{CFG['port']} → {CFG['upstream']}（{_px}；所有 /zen/go chat 先过 qw-gateway 3001，muse/beam 经代理出口）")
+    log(f"muse-proxy 监听 127.0.0.1:{CFG['port']} → {CFG['upstream']}（{_px}；只有 deepseek flash 过 qw-gateway 3001，muse/beam 经代理出口，其余直连）")
     log(f"超时 建连{CONNECT_TIMEOUT}s 请求体{BODY_READ_TIMEOUT}s 首字节{FIRST_BYTE_TIMEOUT}s 流空闲{STREAM_IDLE_TIMEOUT}s")
     if PREFLIGHT:
         t = threading.Thread(target=prober_loop, name="prober", daemon=True)

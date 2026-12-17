@@ -1,7 +1,7 @@
 {
   "name": "openchamber-muse-proxy",
-  "version": "0.59.0",
-  "description": "本地分流反代：按模型前缀决定走代理还是直连，并把 OpenAI 协议翻译给只懂 chat 的上游",
+  "version": "0.63.0",
+  "description": "本地分流反代：只把 deepseek flash 转 qw-gateway（3001），muse/beam 走出口代理，其他模型直连；OpenChamber 状态区展示反代节点/账号/Go 额度",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -13,6 +13,39 @@
     "id": "muse-proxy",
     "name": "网络代理",
     "icon": "assets/icon.svg",
-    "contributes": {}
+    "contributes": {
+      "panel": {
+        "id": "muse-proxy",
+        "name": "网络代理",
+        "icon": "assets/icon.svg",
+        "entry": "panel/index.html"
+      },
+      "statusSection": {
+        "entry": "status/index.html",
+        "title": "网络代理",
+        "height": 330
+      },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "permissions": {
+          "exec": [
+            "systemctl",
+            "python3"
+          ]
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@openchamber/sdk": "2.7.2"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.2",
+    "typescript": "^5.9.2"
   }
 }
